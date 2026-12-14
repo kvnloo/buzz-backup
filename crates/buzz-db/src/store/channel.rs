@@ -559,6 +559,11 @@ const ADMIN_ADDS_CHANNEL_TYPES: [ChannelType; 3] =
 const ADMIN_ADDS_STARTER_REFUSAL: &str =
     "admin_adds is not available on the general and welcome-everyone channels";
 
+/// The refusal for turning `auto_join` on for a channel with a membership
+/// authority: the relay never joins anyone into such a channel.
+pub const AUTO_JOIN_AUTHORITY_REFUSAL: &str =
+    "auto_join is not available on a channel with a membership authority";
+
 /// The refusal for a channel type outside [`ADMIN_ADDS_CHANNEL_TYPES`].
 const ADMIN_ADDS_TYPE_REFUSAL: &str =
     "admin_adds is only available on stream, forum and group channels";
@@ -1445,6 +1450,7 @@ pub(crate) struct ChannelSettingsWriter<'tx> {
     archived: bool,
     listed: bool,
     admin_adds: bool,
+    sealed: bool,
     name: String,
     channel_type: String,
 }
@@ -1471,6 +1477,12 @@ impl ChannelSettingsWriter<'_> {
     /// row lock keeps this current until the transaction ends.
     pub(crate) fn admin_adds(&self) -> bool {
         self.admin_adds
+    }
+
+    /// Whether the channel names a membership authority (NIP-MA). The column
+    /// never changes, so this holds for the channel's life.
+    pub(crate) fn has_membership_authority(&self) -> bool {
+        self.sealed
     }
 
     /// The channel's name and type when the lock was taken. The row lock
@@ -1570,8 +1582,9 @@ async fn lock_channel_row(
     // `KEY SHARE` lock on the channel (`insert_auto_membership`'s channel
     // check).
     #[allow(clippy::type_complexity)]
-    let (previous_visibility, archived, listed, admin_adds, name, channel_type): (
+    let (previous_visibility, archived, listed, admin_adds, sealed, name, channel_type): (
         String,
+        bool,
         bool,
         bool,
         bool,
@@ -1579,7 +1592,7 @@ async fn lock_channel_row(
         String,
     ) = sqlx::query_as(sqlx::AssertSqlSafe(format!(
         "SELECT visibility::text, archived_at IS NOT NULL, {LISTED_CHANNEL_SQL}, admin_adds, \
-             name, channel_type::text \
+             membership_authority IS NOT NULL, name, channel_type::text \
              FROM channels \
              WHERE community_id = $1 AND id = $2 AND deleted_at IS NULL FOR NO KEY UPDATE"
     )))
@@ -1597,6 +1610,7 @@ async fn lock_channel_row(
         archived,
         listed,
         admin_adds,
+        sealed,
         name,
         channel_type,
     })
@@ -1622,6 +1636,14 @@ async fn update_channel_on(
         ));
     }
     w.check_covers(&updates)?;
+    // The relay never joins anyone into a channel whose membership its
+    // authority sets (NIP-MA). This is the one writer of the column, so the
+    // event path and `update_channel` both refuse here.
+    if updates.auto_join == Some(true) && w.has_membership_authority() {
+        return Err(DbError::AccessDenied(
+            AUTO_JOIN_AUTHORITY_REFUSAL.to_string(),
+        ));
+    }
     if updates.visibility.as_deref() == Some(ChannelVisibility::Open.as_str())
         && w.previous_visibility() == ChannelVisibility::Private.as_str()
         && has_member_besides_sender_and_agents(w, sender).await?
