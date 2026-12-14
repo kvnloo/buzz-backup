@@ -402,6 +402,7 @@ async fn channel_create_resend_requires_exact_timestamp_and_live_community_row()
         labels: &[],
         unlisted: false,
         admin_adds: false,
+        membership_authority: None,
         members: &[],
     };
     assert!(matches!(
