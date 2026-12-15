@@ -221,6 +221,26 @@ async fn apply_authority_list(
         tx.rollback().await?;
         return Ok(AuthorityListWrite::Refused(ListRejection::NotNewer));
     }
+    // The relay re-signs the channel's discovery events after the commit, best
+    // effort. A change queues the durable follow-up in this transaction, so a
+    // refresh that fails (or a relay that stops) is still done, by the worker
+    // of [`AUTHORITY_DISCOVERY_KIND`]; the worker skips one the inline refresh
+    // already did.
+    if !changes.is_empty() {
+        crate::outbox::enqueue_in_transaction(
+            &mut tx,
+            &crate::outbox::NewOutboxItem {
+                channel_id: Some(channel_id),
+                kind: AUTHORITY_DISCOVERY_KIND,
+                dedup_key: None,
+                payload: &serde_json::json!({}),
+                max_attempts: AUTHORITY_DISCOVERY_ATTEMPTS,
+                run_after: AUTHORITY_DISCOVERY_GRACE,
+                expires_after: None,
+            },
+        )
+        .await?;
+    }
     tx.commit().await?;
 
     Ok(AuthorityListWrite::Applied(Box::new(
@@ -230,6 +250,47 @@ async fn apply_authority_list(
             changes,
         },
     )))
+}
+
+/// The generic outbox kind of the follow-up that re-signs a channel's
+/// discovery events after an authority list changed its membership.
+pub const AUTHORITY_DISCOVERY_KIND: &str = "authority_discovery";
+
+/// Claims allowed before the follow-up fails as exhausted: with the worker's
+/// backoff (one second up to five minutes) about an hour of retries.
+pub const AUTHORITY_DISCOVERY_ATTEMPTS: i32 = 16;
+
+/// How long the follow-up waits before its first claim, so the inline refresh
+/// that follows the commit normally runs first and the worker finds it done.
+pub const AUTHORITY_DISCOVERY_GRACE: std::time::Duration = std::time::Duration::from_secs(30);
+
+impl Db {
+    /// Whether the channel's relay-signed kind:39001 is newer than `after`,
+    /// to the second: the relay has re-signed the channel's discovery events
+    /// since then. A kind:39001 is checked because every re-sign writes it
+    /// with the kind:39000.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "discovery_refreshed_after", system = "postgresql")]
+    pub async fn discovery_refreshed_after(
+        &self,
+        scope: Scope,
+        relay_pubkey: &[u8],
+        after: DateTime<Utc>,
+    ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        Ok(sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM events WHERE community_id = $1 AND channel_id = $2 \
+             AND pubkey = $3 AND kind = 39001 AND deleted_at IS NULL \
+             AND date_trunc('second', created_at) > date_trunc('second', $4::timestamptz))",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(relay_pubkey)
+        .bind(after)
+        .fetch_one(&self.pool)
+        .await?)
+    }
 }
 
 /// The position of the newest list the authority has for the channel, which

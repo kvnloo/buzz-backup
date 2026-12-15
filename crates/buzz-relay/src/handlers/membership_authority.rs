@@ -168,6 +168,15 @@ pub(crate) async fn accept_list(
         None,
     )
     .await;
+    super::side_effects::announce_authority_list(
+        tenant,
+        state,
+        channel_id,
+        &event.pubkey.to_bytes(),
+        &applied.channel_type,
+        &applied.changes,
+    )
+    .await;
 
     Ok(IngestResult {
         event_id: event.id.to_hex(),
