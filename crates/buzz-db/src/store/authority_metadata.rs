@@ -18,7 +18,10 @@ use buzz_datastore_tracing::datastore_span;
 ///
 /// Each branch seeks an index: the authority by the partial index on the
 /// channels that name one, the creator by `idx_channels_created_by`. The
-/// creator's branch looks for a list the authority signed for the channel, by
+/// creator's branch is closed by any list the channel has accepted, from any
+/// signer (a row of `membership_authority_lists`, a primary-key seek), so a
+/// handoff to a key that has not published yet does not reopen it. It is also
+/// closed by a list the current authority signed that predates those rows, by
 /// the authority's `(pubkey, kind)` rows, live or taken down: a list taken
 /// down is still the first list.
 pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = "SELECT c.id FROM channels c \
@@ -29,6 +32,8 @@ pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = "SELECT c.id FROM channels 
      WHERE c.community_id = $1 AND c.created_by = $2 \
        AND c.membership_authority IS NOT NULL \
        AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
+       AND NOT EXISTS (SELECT 1 FROM membership_authority_lists k \
+                       WHERE k.community_id = c.community_id AND k.channel_id = c.id) \
        AND NOT EXISTS (SELECT 1 FROM events l \
                        WHERE l.community_id = c.community_id \
                          AND l.pubkey = c.membership_authority \
@@ -43,6 +48,9 @@ const GROUP_METADATA_READERS_SQL: &str = "SELECT k.key FROM unnest($3::bytea[]) 
                      AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
                      AND (c.membership_authority = k.key \
                           OR (c.created_by = k.key AND c.membership_authority IS NOT NULL \
+                              AND NOT EXISTS (SELECT 1 FROM membership_authority_lists h \
+                                              WHERE h.community_id = c.community_id \
+                                                AND h.channel_id = c.id) \
                               AND NOT EXISTS (SELECT 1 FROM events l \
                                               WHERE l.community_id = c.community_id \
                                                 AND l.pubkey = c.membership_authority \

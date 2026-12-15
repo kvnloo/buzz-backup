@@ -378,8 +378,9 @@ async fn decide_request(
 pub struct RequestReads {
     /// Live channels whose membership authority is the reader.
     pub authority_of: Vec<Uuid>,
-    /// Live authority channels where the reader has a request, or a decision
-    /// names it.
+    /// Live channels that have a membership authority, or keep the requests it
+    /// decided after a handoff to `none`, where the reader has a request or a
+    /// decision names it.
     pub involved_in: Vec<Uuid>,
 }
 
@@ -392,16 +393,22 @@ impl RequestReads {
 
 /// `$1` is the community, `$2` the reader's key, `$3` its hex. The first
 /// column is the channel, the second whether the reader is its authority.
-/// Every half seeks: the channels with an authority through their partial
-/// index, the reader's own requests through the events index on
+/// A channel the relay has taken back from its authority keeps its decided
+/// requests and their decisions, so the reader's part in them is read as before:
+/// a channel counts for the second half when it has an authority or still holds
+/// a request row. Every half seeks: the channels with an authority through their
+/// partial index, the reader's own requests through the events index on
 /// `(community, kind, pubkey)` (a withdrawn request is deleted, so it no
 /// longer ties the reader to the channel), the decisions naming it through the
 /// mention index on `(community, key, kind)`.
-const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
+pub(crate) const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
      WHERE c.community_id = $1 AND c.membership_authority = $2 AND c.deleted_at IS NULL \
      UNION ALL \
      SELECT c.id, FALSE FROM channels c \
-     WHERE c.community_id = $1 AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
+     WHERE c.community_id = $1 AND c.deleted_at IS NULL \
+       AND (c.membership_authority IS NOT NULL OR EXISTS ( \
+            SELECT 1 FROM membership_authority_requests kept \
+            WHERE kept.community_id = c.community_id AND kept.channel_id = c.id)) \
        AND c.id IN (SELECT r.channel_id FROM events r \
                     WHERE r.community_id = $1 AND r.pubkey = $2 AND r.deleted_at IS NULL \
                       AND r.kind IN (9000, 9001, 9021, 9022) AND r.channel_id IS NOT NULL \

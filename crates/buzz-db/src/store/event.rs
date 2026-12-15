@@ -64,14 +64,13 @@ pub struct EventQuery {
     /// (NIP-MA). The relay's group-state reads set `pubkey` to the relay key,
     /// which signs every group-state row except an authority channel's list.
     pub authority_lists: bool,
-    /// Channels outside [`EventQuery::channel_ids`] whose member list
-    /// (kind:39002, NIP-MA) [`EventQuery::reader`] may read: an authority
-    /// channel's list for its authority, and the list that removed the reader
-    /// from it (see `Db::member_list_channels`). Resolved up front, once per
-    /// reader, so the read keeps its `channel_id = ANY(..)` seek. A query that
-    /// reads kind:39002 admits those channels' kind:39002 rows and no other
-    /// kind from them.
-    pub member_list_channels: Vec<Uuid>,
+    /// Member lists (kind:39002, NIP-MA) outside [`EventQuery::channel_ids`]
+    /// that [`EventQuery::reader`] may read: an authority channel's lists for
+    /// its authority, and the lists that name the reader or removed it (see
+    /// `Db::member_list_reads`). Resolved up front, once per reader, so the
+    /// read keeps its `channel_id = ANY(..)` seek. A query that reads
+    /// kind:39002 admits those lists and no other row.
+    pub member_lists: crate::membership_authority::MemberListReads,
     /// Channels outside [`EventQuery::channel_ids`] whose membership requests
     /// and decisions [`EventQuery::reader`] may read in part (see
     /// [`RequestReads`], `Db::request_read_channels`). Resolved up front, once
@@ -189,7 +188,10 @@ impl EventQuery {
             pubkey: None,
             group_metadata_channels: Vec::new(),
             authority_lists: false,
-            member_list_channels: Vec::new(),
+            member_lists: crate::membership_authority::MemberListReads {
+                channels: Vec::new(),
+                ids: Vec::new(),
+            },
             request_reads: crate::membership_authority_requests::RequestReads {
                 authority_of: Vec::new(),
                 involved_in: Vec::new(),
@@ -252,18 +254,16 @@ impl EventQuery {
     }
 
     /// Whether this query's channel scope also admits kind:39002 rows outside
-    /// [`EventQuery::channel_ids`], from [`EventQuery::member_list_channels`].
+    /// [`EventQuery::channel_ids`], from [`EventQuery::member_lists`].
     /// A kind:39002 row the query returns from a channel it does not name was
     /// admitted by the database for that reason alone.
     pub fn admits_member_lists(&self) -> bool {
-        self.channel_ids.is_some()
-            && self.channel_id.is_none()
-            && member_list_channels(self).is_some()
+        self.channel_ids.is_some() && self.channel_id.is_none() && member_list_reads(self).is_some()
     }
 
     /// The kinds this query's channel scope admits from channels it does not
     /// name: kind:39000 metadata ([`EventQuery::group_metadata_channels`]),
-    /// member lists ([`EventQuery::member_list_channels`]) and the
+    /// member lists ([`EventQuery::member_lists`]) and the
     /// requests and decisions of [`EventQuery::request_reads`]. A row of one
     /// of those kinds from outside the scope was admitted by the database
     /// for that reason alone.
@@ -271,7 +271,7 @@ impl EventQuery {
         let scoped = self.channel_ids.is_some() && self.channel_id.is_none();
         OutsideScope {
             metadata: scoped && group_metadata_channels(self).is_some(),
-            lists: scoped && member_list_channels(self).is_some(),
+            lists: scoped && member_list_reads(self).is_some(),
             requests: scoped && request_reads(self).is_some(),
         }
     }
@@ -803,7 +803,7 @@ fn recent_pass_split(
 }
 
 /// The `LIMIT` [`query_events_on`] applies: the requested page, clamped.
-fn page_limit(q: &EventQuery) -> i64 {
+pub(crate) fn page_limit(q: &EventQuery) -> i64 {
     q.limit
         .unwrap_or(100)
         .min(q.max_limit.unwrap_or(DEFAULT_MAX_PAGE_LIMIT))
@@ -821,7 +821,7 @@ fn reference_tag_fence(q: &EventQuery) -> bool {
 /// Generic SQL for [`query_events_on`], after [`answer_without_db`]: the rows
 /// of `q` inside `range` (see [`crate::store::recent_pass`]), at most
 /// `limit_val`.
-fn build_query_events_sql(
+pub(crate) fn build_query_events_sql(
     q: &EventQuery,
     range: Range,
     limit_val: i64,
@@ -1194,7 +1194,7 @@ fn per_channel_scope(q: &EventQuery) -> Option<&[Uuid]> {
         && !q.global_only
         && q.p_tag_hex.is_none()
         && group_metadata_channels(q).is_none()
-        && member_list_channels(q).is_none()
+        && member_list_reads(q).is_none()
         && request_reads(q).is_none()
         && !reference_tag_fence(q)
         && q.offset.unwrap_or(0) == 0
@@ -1556,21 +1556,22 @@ fn push_d_tag_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q:
 /// A channel's member list, the one group-state kind its authority signs.
 const KIND_MEMBER_LIST: u32 = buzz_core::kind::KIND_NIP29_GROUP_MEMBERS;
 
-/// AND [`EventQuery::pubkey`], with an authority channel's member list added
-/// when [`EventQuery::authority_lists`] is set: kind:39002 whose signer is the
-/// membership authority of the row's own channel.
+/// AND [`EventQuery::pubkey`], with a channel's authority lists added when
+/// [`EventQuery::authority_lists`] is set: kind:39002 that the row's channel
+/// keeps as a list of a key besides the relay (its authority's current list, and
+/// every handoff list it still serves), whoever signed it.
 ///
 /// Two shapes, chosen so the read keeps its index:
-/// - With `d` values (the list's `d` is its channel id), the authorities of
-///   the named channels are looked up once, in an uncorrelated subquery, and
-///   the signer test stays one `pubkey = ANY(array)` the
+/// - With `d` values (the list's `d` is its channel id), the signers of the
+///   named channels' live lists are looked up once, in an uncorrelated
+///   subquery, and the signer test stays one `pubkey = ANY(array)` the
 ///   `(community_id, kind, pubkey, d_tag)` index can seek on. A correlated
 ///   test cannot be an index condition and widened that read to every
 ///   kind:39002 head with a matching `d`.
 /// - Otherwise (`#p` reads, which the mention join drives) the test is a
-///   primary-key probe of the row's own channel, run only for rows the
+///   primary-key probe of the list's own history row, run only for rows the
 ///   relay's key did not already match.
-// scope-lint: manual: both subqueries pin channels.community_id (the bound community or the row's own)
+// scope-lint: manual: both subqueries pin community_id (the bound community or the row's own)
 fn push_pubkey_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
     let Some(ref pk) = q.pubkey else {
         return;
@@ -1592,25 +1593,26 @@ fn push_pubkey_filter(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push(format!(" AND ({row}.pubkey = "))
             .push_bind(pk.clone())
             .push(format!(
-                " OR ({row}.kind = {KIND_MEMBER_LIST} AND {row}.pubkey = \
-                 (SELECT authority.membership_authority FROM channels authority \
-                  WHERE authority.community_id = {row}.community_id AND authority.id = {row}.channel_id)))"
+                " OR ({row}.kind = {KIND_MEMBER_LIST} AND EXISTS \
+                 (SELECT 1 FROM membership_authority_lists kept \
+                  WHERE kept.community_id = {row}.community_id \
+                    AND kept.channel_id = {row}.channel_id AND kept.list_id = {row}.id)))"
             ));
         return;
     }
-    // A `d` that is not a channel id names no authority channel.
+    // A `d` that is not a channel id names no channel with lists.
     let channels: Vec<Uuid> = named
         .iter()
         .filter_map(|d| Uuid::parse_str(d).ok())
         .collect();
     qb.push(format!(" AND {row}.pubkey = ANY (ARRAY["))
         .push_bind(pk.clone())
-        .push("]::bytea[] || COALESCE((SELECT array_agg(authority.membership_authority) FROM channels authority WHERE authority.community_id = ")
+        .push("]::bytea[] || COALESCE((SELECT array_agg(DISTINCT signed.pubkey) FROM events signed WHERE signed.community_id = ")
         .push_bind(q.community_id.as_uuid())
-        .push(" AND authority.id = ANY(")
+        .push(" AND signed.channel_id = ANY(")
         .push_bind(channels)
         .push(format!(
-            ") AND authority.membership_authority IS NOT NULL), ARRAY[]::bytea[])) \
+            ") AND signed.kind = {KIND_MEMBER_LIST} AND signed.deleted_at IS NULL), ARRAY[]::bytea[])) \
              AND ({row}.kind = {KIND_MEMBER_LIST} OR {row}.pubkey = "
         ))
         .push_bind(pk.clone())
@@ -1648,7 +1650,7 @@ fn push_tag_value_filters(
 /// each call, over every `events` partition when it has no `since`.
 ///
 /// A query that reads kind:39000 or kind:39002 also admits that kind from
-/// [`EventQuery::group_metadata_channels`] or [`EventQuery::member_list_channels`],
+/// [`EventQuery::group_metadata_channels`] or [`EventQuery::member_lists`],
 /// the channels whose metadata or member list the
 /// reader may read outside the set; no other kind gains a channel.
 fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q: &EventQuery) {
@@ -1656,11 +1658,11 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         return;
     };
     let metadata_channels = group_metadata_channels(q);
-    let list_channels = member_list_channels(q);
+    let list_reads = member_list_reads(q);
     let requests = request_reads(q);
     if ch_ids.is_empty()
         && metadata_channels.is_none()
-        && list_channels.is_none()
+        && list_reads.is_none()
         && requests.is_none()
     {
         if q.channel_ids_include_global {
@@ -1697,14 +1699,18 @@ fn push_channel_scope(qb: &mut QueryBuilder<sqlx::Postgres>, col_prefix: &str, q
         qb.push("))");
         first = false;
     }
-    if let Some(channels) = list_channels {
+    if let Some(lists) = list_reads {
         if !first {
             qb.push(" OR ");
         }
+        // The channels keep the read on its channel seek; the ids narrow it to
+        // the lists of those channels the reader may read.
         qb.push(format!(
             "({col_prefix}kind = {KIND_MEMBER_LIST} AND {col_prefix}channel_id = ANY("
         ))
-        .push_bind(channels.to_vec());
+        .push_bind(lists.channels.clone());
+        qb.push(format!(") AND {col_prefix}id = ANY("))
+            .push_bind(lists.ids.clone());
         qb.push("))");
         first = false;
     }
@@ -1835,15 +1841,15 @@ fn push_request_arms(
     }
 }
 
-/// The channels whose member list a query reads past
-/// [`EventQuery::channel_ids`]: set when the query reads kind:39002 and the
-/// reader may read some channel's list without reading the channel (NIP-MA).
-fn member_list_channels(q: &EventQuery) -> Option<&[Uuid]> {
+/// The member lists a query reads past [`EventQuery::channel_ids`]: set when
+/// the query reads kind:39002 and the reader may read some list without
+/// reading its channel (NIP-MA).
+fn member_list_reads(q: &EventQuery) -> Option<&crate::membership_authority::MemberListReads> {
     let reads_lists = q
         .kinds
         .as_ref()
         .is_some_and(|kinds| kinds.contains(&(KIND_MEMBER_LIST as i32)));
-    Some(q.member_list_channels.as_slice()).filter(|channels| reads_lists && !channels.is_empty())
+    Some(&q.member_lists).filter(|lists| reads_lists && !lists.is_empty())
 }
 
 // scope-lint: manual: pushes kind and tag tests on the caller's row; reads no table
@@ -4008,7 +4014,10 @@ mod e_tag_filter_shape_tests {
             "a reader with no list channel gains nothing"
         );
         assert!(per_channel_scope(&q).is_some());
-        q.member_list_channels = vec![Uuid::new_v4()];
+        q.member_lists = crate::membership_authority::MemberListReads {
+            channels: vec![Uuid::new_v4()],
+            ids: vec![vec![1; 32]],
+        };
         assert!(q.admits_member_lists());
         assert!(per_channel_scope(&q).is_none());
         q.kinds = Some(vec![9]);

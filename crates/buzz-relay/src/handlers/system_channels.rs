@@ -358,7 +358,7 @@ pub(crate) fn narrow_system_discovery(
 /// `metadata_channels` and `list_channels` are the channels whose kind:39000
 /// and member list (kind:39002) the reader may read without reading the
 /// channel (NIP-MA, `Db::group_metadata_channels` and
-/// `Db::member_list_channels`). A filter that reads that kind and names one
+/// `Db::member_list_reads`). A filter that reads that kind and names one
 /// routes that channel's live events too; the fan-out gate then lets through
 /// only that kind.
 pub(crate) fn filter_live_scope(

@@ -151,7 +151,7 @@ pub async fn handle_count(
 
     // The lists this reader may read without the channel (NIP-MA), looked up
     // once when any filter counts kind:39002.
-    let member_list_channels = match super::req::resolve_member_list_channels(
+    let member_lists = match super::req::resolve_member_lists(
         &state,
         conn.tenant.community(),
         &pubkey_bytes,
@@ -295,7 +295,7 @@ pub async fn handle_count(
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
-            super::req::grant_member_lists(&mut query, &member_list_channels);
+            super::req::grant_member_lists(&mut query, &member_lists);
             super::req::grant_request_reads(&mut query, &request_reads, &filter_scope);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
@@ -383,7 +383,7 @@ pub async fn handle_count(
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
             super::req::grant_group_metadata(&mut query, &group_metadata_channels);
-            super::req::grant_member_lists(&mut query, &member_list_channels);
+            super::req::grant_member_lists(&mut query, &member_lists);
             let channel_scope = super::system_channels::filter_channel_scope(
                 filter,
                 &accessible_channels,
