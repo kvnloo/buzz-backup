@@ -976,3 +976,23 @@ async fn a_sealed_channels_member_list_cannot_be_deleted() {
         }
     }
 }
+
+/// A kind:9023 is not stored yet, in any channel and from any member: the
+/// relay knows the kind but has no handler for it, so it is refused rather
+/// than kept as a plain event.
+/// Mutation: drop the refusal in `ingest_event_in_mode` → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn a_membership_decision_is_not_accepted_yet() {
+    let on = with_flag(&state().await, true);
+    let tenant = community(&on, "authority-decision").await;
+    let creator = Keys::generate();
+    let (channel, created) = try_create(&on, &tenant, &creator, &[&["visibility", "open"]]).await;
+    created.expect("channel");
+    let h = channel.to_string();
+    refused_with(
+        try_publish(&on, &tenant, &creator, 9023, &[&["h", &h]]).await,
+        super::membership_authority::DECISIONS_NOT_ACCEPTED,
+    );
+    assert_eq!(count_events(&on, &tenant, channel, 9023).await, 0);
+}
