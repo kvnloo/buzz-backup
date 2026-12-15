@@ -3312,6 +3312,35 @@ async fn ingest_event_in_mode(
         return Ok(accepted);
     }
 
+    // The authority's decision on a request takes its own route too: the
+    // authority need not be a member, and the decision is stored and settles
+    // its request in one transaction rather than going through the member
+    // gates below.
+    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
+        if !matches!(mode, IngestMode::Live) {
+            return Err(IngestError::Rejected(
+                "invalid: a membership decision can't be scheduled".into(),
+            ));
+        }
+        let decision = super::membership_authority::parse(&event)?;
+        let channel = decision.channel;
+        check_token_channel_access(&auth, channel).map_err(IngestError::AuthFailed)?;
+        let accepted =
+            super::membership_authority::accept_decision(tenant, state, &event, &decision).await?;
+        if accepted.message.is_empty() {
+            emit(
+                tracer,
+                TraceAction::WriteInsert {
+                    msg_id: msg_id_label(event.id.as_bytes()),
+                    channel: channel_label(channel),
+                    claimed_community: claimed_community_from_event(&event),
+                },
+                state_for_request(tenant, auth.pubkey()),
+            );
+        }
+        return Ok(accepted);
+    }
+
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);
     // Outer `kind:30360` instructions defer media checks to NIP-SL check 11
@@ -3510,15 +3539,6 @@ async fn ingest_event_in_mode(
 
     if is_global_only_kind(kind_u32) {
         channel_id = None;
-    }
-
-    // The relay admits the authority's decision (kind:9023) like the other
-    // channel commands but has no handler for it yet: refuse it, so none is
-    // stored as a plain event.
-    if kind_u32 == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
-        return Err(IngestError::Rejected(
-            super::membership_authority::DECISIONS_NOT_ACCEPTED.into(),
-        ));
     }
 
     if requires_h_channel_scope(kind_u32) && channel_id.is_none() {
