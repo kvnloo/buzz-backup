@@ -132,7 +132,151 @@ pub(crate) async fn remove_request(
     Ok(())
 }
 
+/// The channels, outside a reader's usual scope, in which it may read some
+/// of the requests and decisions of a channel with a membership authority
+/// (NIP-MA). Resolved once per request by [`Db::request_read_channels`] and
+/// carried on the query, which reads the rows below only from these channels:
+///
+/// - the requests of `authority_of`, while they are pending: the reader is
+///   the channel's authority;
+/// - the requests `involved_in` that the reader wrote, the decisions that
+///   settled them, and the decisions that name the reader.
+///
+/// A reader that is a member (or reads an open channel) reads the channel's
+/// requests and decisions through the ordinary scope as any other event.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RequestReads {
+    /// Live channels whose membership authority is the reader.
+    pub authority_of: Vec<Uuid>,
+    /// Live authority channels where the reader has a request, or a decision
+    /// names it.
+    pub involved_in: Vec<Uuid>,
+}
+
+impl RequestReads {
+    /// Whether the reader may read nothing outside its scope.
+    pub fn is_empty(&self) -> bool {
+        self.authority_of.is_empty() && self.involved_in.is_empty()
+    }
+}
+
+/// `$1` is the community, `$2` the reader's key, `$3` its hex. The first
+/// column is the channel, the second whether the reader is its authority.
+/// Every half seeks: the channels with an authority through their partial
+/// index, the reader's own requests through the events index on
+/// `(community, kind, pubkey)` (a withdrawn request is deleted, so it no
+/// longer ties the reader to the channel), the decisions naming it through the
+/// mention index on `(community, key, kind)`.
+const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
+     WHERE c.community_id = $1 AND c.membership_authority = $2 AND c.deleted_at IS NULL \
+     UNION ALL \
+     SELECT c.id, FALSE FROM channels c \
+     WHERE c.community_id = $1 AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
+       AND c.id IN (SELECT r.channel_id FROM events r \
+                    WHERE r.community_id = $1 AND r.pubkey = $2 AND r.deleted_at IS NULL \
+                      AND r.kind IN (9000, 9001, 9021, 9022) AND r.channel_id IS NOT NULL \
+                    UNION \
+                    SELECT m.channel_id FROM event_mentions m \
+                    WHERE m.community_id = $1 AND m.pubkey_hex = $3 AND m.event_kind = 9023)";
+
 impl Db {
+    /// The channels the user may read requests and decisions of outside its
+    /// usual scope ([`RequestReads`]).
+    ///
+    /// Scope: [`Scope::User`].
+    #[datastore_span(name = "request_read_channels", system = "postgresql")]
+    pub async fn request_read_channels(&self, scope: Scope) -> Result<RequestReads> {
+        let Scope::User(community_id, user) = &scope else {
+            return Err(DbError::InvalidData(
+                "request_read_channels needs a user scope".into(),
+            ));
+        };
+        let rows: Vec<(Uuid, bool)> = sqlx::query_as(REQUEST_READ_CHANNELS_SQL)
+            .bind(community_id.as_uuid())
+            .bind(user.to_bytes().as_slice())
+            .bind(user.to_hex())
+            .fetch_all(&self.pool)
+            .await?;
+        let mut reads = RequestReads::default();
+        for (channel, authority) in rows {
+            if authority {
+                reads.authority_of.push(channel);
+            } else {
+                reads.involved_in.push(channel);
+            }
+        }
+        Ok(reads)
+    }
+
+    /// Which of `candidates` (keys that are not members of the channel) may
+    /// read `event`, a request or decision stored in it (NIP-MA):
+    ///
+    /// - a request: its author, and the channel's membership authority while
+    ///   the request is pending;
+    /// - a decision: the people its `p` tags name, and the author of the
+    ///   request it settled.
+    ///
+    /// A key the channel's rows don't tie to the event is left out. An
+    /// ordinary channel has no authority and no rows, so only a request's
+    /// author is returned there, who could read it anyway.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "request_event_readers", system = "postgresql")]
+    pub async fn request_event_readers(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        candidates: &[Vec<u8>],
+    ) -> Result<Vec<Vec<u8>>> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let kind = u32::from(event.kind.as_u16());
+        let mut readers: Vec<Vec<u8>> = Vec::new();
+        if kind == buzz_core::kind::KIND_NIP29_REQUEST_DECISION {
+            let named: std::collections::HashSet<Vec<u8>> = event
+                .tags
+                .iter()
+                .filter(|tag| tag.kind().to_string() == "p")
+                .filter_map(|tag| tag.content().and_then(|key| hex::decode(key).ok()))
+                .collect();
+            let requester: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT pubkey FROM membership_authority_requests \
+                 WHERE community_id = $1 AND channel_id = $2 AND decision_id = $3",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await?;
+            readers.extend(
+                candidates
+                    .iter()
+                    .filter(|key| named.contains(*key) || requester.as_ref() == Some(*key))
+                    .cloned(),
+            );
+        } else if buzz_core::membership_authority::decision::is_request_kind(kind) {
+            let author = event.pubkey.to_bytes().to_vec();
+            let authority_pending: Option<Vec<u8>> = sqlx::query_scalar(
+                "SELECT c.membership_authority FROM channels c \
+                 JOIN membership_authority_requests r ON r.community_id = c.community_id \
+                   AND r.channel_id = c.id AND r.request_id = $3 AND r.decision_id IS NULL \
+                 WHERE c.community_id = $1 AND c.id = $2 AND c.deleted_at IS NULL",
+            )
+            .bind(community_id.as_uuid())
+            .bind(channel_id)
+            .bind(event.id.as_bytes().as_slice())
+            .fetch_optional(&self.pool)
+            .await?
+            .flatten();
+            readers.extend(
+                candidates
+                    .iter()
+                    .filter(|key| **key == author || authority_pending.as_ref() == Some(*key))
+                    .cloned(),
+            );
+        }
+        Ok(readers)
+    }
+
     /// The row of request `request_id` in the channel, `None` when the
     /// channel holds no such request (it was withdrawn, or never was one).
     ///

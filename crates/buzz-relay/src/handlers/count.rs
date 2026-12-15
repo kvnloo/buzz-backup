@@ -168,6 +168,25 @@ pub async fn handle_count(
         }
     };
 
+    // The requests and decisions this reader may read without the channel
+    // (NIP-MA), looked up once when any filter counts them.
+    let request_reads = match super::req::resolve_request_reads(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+    )
+    .await
+    {
+        Ok(reads) => reads,
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Request read lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
     // Off-mode: proceed unconditionally.
@@ -246,10 +265,15 @@ pub async fn handle_count(
                 &named_only,
             );
             let scope: HashSet<_> = filter_scope.iter().collect();
+            let reads_requests = super::req::filter_reads_requests(filter);
             let authorized_requested: Vec<_> = requested_channels
                 .iter()
                 .copied()
-                .filter(|channel_id| scope.contains(channel_id))
+                .filter(|channel_id| {
+                    scope.contains(channel_id)
+                        || (reads_requests
+                            && super::req::reads_channel(&request_reads, *channel_id))
+                })
                 .collect();
             if authorized_requested.is_empty() {
                 continue;
@@ -272,6 +296,7 @@ pub async fn handle_count(
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
             super::req::grant_member_lists(&mut query, &member_list_channels);
+            super::req::grant_request_reads(&mut query, &request_reads, &filter_scope);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -359,6 +384,12 @@ pub async fn handle_count(
             query.reader = Some(pubkey_bytes.clone());
             super::req::grant_group_metadata(&mut query, &group_metadata_channels);
             super::req::grant_member_lists(&mut query, &member_list_channels);
+            let channel_scope = super::system_channels::filter_channel_scope(
+                filter,
+                &accessible_channels,
+                &named_only,
+            );
+            super::req::grant_request_reads(&mut query, &request_reads, &channel_scope);
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

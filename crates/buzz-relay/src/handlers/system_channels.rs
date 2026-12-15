@@ -130,7 +130,7 @@ pub(crate) fn filter_is_group_state_only(filter: &Filter) -> bool {
 
 /// Channel IDs that `filter` names: its `#h` values, and its `#d` values when
 /// the filter asks only for group-state kinds. Malformed values are skipped.
-fn named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
+pub(crate) fn named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
     let h = filter
         .generic_tags
         .get(&SingleLetterTag::lowercase(Alphabet::H));
