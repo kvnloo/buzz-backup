@@ -547,7 +547,7 @@ pub static MEMBERSHIP_AUTHORITY_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_AUTHORITY_ENABLED",
     ACCESS,
     strict_bool!("BUZZ_MEMBERSHIP_AUTHORITY_ENABLED", false),
-    "Let new channels name a membership authority (NIP-MA).",
+    "Let a channel be given a membership authority, at creation or by an owner's upgrade (NIP-MA).",
 );
 pub static MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY: Startup<u32> = startup(
     "BUZZ_MEMBERSHIP_AUTHORITY_MAX_PENDING_PER_KEY",
