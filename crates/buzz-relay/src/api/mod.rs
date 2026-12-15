@@ -366,8 +366,70 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
+            false,
         )
         .await
+        .map(|(owner, _)| owner)
+    }
+
+    /// [`enforce_relay_membership`] for the routes where the named membership
+    /// authority of a channel may publish and read that channel's authority
+    /// events without being a community member (NIP-MA): the event, query and
+    /// count routes. A key that is no member but is a channel's named authority
+    /// is admitted as restricted (the second value), after the same ban check a
+    /// member gets, so a banned authority is refused. The caller must then limit
+    /// the request to what [`AuthorityOnly`](buzz_auth::Scope::AuthorityOnly)
+    /// allows.
+    pub(crate) async fn enforce_relay_membership_or_authority(
+        state: &AppState,
+        tenant: &TenantContext,
+        pubkey_bytes: &[u8],
+        auth_tag_header: Option<&str>,
+        signed_auth_created_at: Option<u64>,
+        token_owner: Option<nostr::PublicKey>,
+    ) -> Result<(Option<nostr::PublicKey>, bool), MembershipRefusal> {
+        enforce_membership(
+            state,
+            tenant,
+            pubkey_bytes,
+            auth_tag_header,
+            signed_auth_created_at,
+            token_owner,
+            true,
+        )
+        .await
+    }
+
+    /// The scopes of a principal admitted only as a channel's named membership
+    /// authority: what its reads and writes need to reach the relay's gates,
+    /// plus the marker every gate that would give a member more checks for.
+    pub(crate) fn authority_only_scopes() -> Vec<buzz_auth::Scope> {
+        vec![
+            buzz_auth::Scope::MessagesRead,
+            buzz_auth::Scope::AdminChannels,
+            buzz_auth::Scope::AuthorityOnly,
+        ]
+    }
+
+    /// Whether `scopes` are those of a principal admitted only as a named
+    /// membership authority.
+    pub(crate) fn is_authority_only(scopes: &[buzz_auth::Scope]) -> bool {
+        scopes.contains(&buzz_auth::Scope::AuthorityOnly)
+    }
+
+    /// Whether `pubkey_bytes` is the named membership authority of a live
+    /// channel of the community. It decides nothing alone: callers ask it only
+    /// of a key that is no member, and after the ban check.
+    pub(crate) async fn named_authority(
+        state: &AppState,
+        community: CommunityId,
+        pubkey_bytes: &[u8],
+    ) -> Result<bool, String> {
+        state
+            .db
+            .is_membership_authority(Scope::Home(community), pubkey_bytes)
+            .await
+            .map_err(|e| format!("authority check failed: {e}"))
     }
 
     /// With a verified agent token, every refusal is NIP-FI's fixed denial.
@@ -378,7 +440,8 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-    ) -> Result<Option<nostr::PublicKey>, MembershipRefusal> {
+        allow_authority: bool,
+    ) -> Result<(Option<nostr::PublicKey>, bool), MembershipRefusal> {
         let result = admit_member(
             state,
             tenant,
@@ -386,6 +449,7 @@ pub mod relay_members {
             auth_tag_header,
             signed_auth_created_at,
             token_owner,
+            allow_authority,
         )
         .await;
         // An agent token's owner-decided refusal is its request's NIP-FI
@@ -414,8 +478,10 @@ pub mod relay_members {
         auth_tag_header: Option<&str>,
         signed_auth_created_at: Option<u64>,
         token_owner: Option<nostr::PublicKey>,
-    ) -> Result<Option<nostr::PublicKey>, Refused> {
+        allow_authority: bool,
+    ) -> Result<(Option<nostr::PublicKey>, bool), Refused> {
         let community = tenant.community();
+        let mut restricted = false;
         let owner = match check_relay_membership(
             state,
             tenant,
@@ -428,6 +494,20 @@ pub mod relay_members {
         {
             Ok(MembershipDecision::OpenRelay) | Ok(MembershipDecision::Member) => None,
             Ok(MembershipDecision::ViaOwner(owner)) => Some(owner),
+            // A key that is no member but is a channel's named membership
+            // authority (NIP-MA) is admitted for that channel's authority
+            // events only. It still meets the ban check below, which no
+            // exception skips.
+            Ok(MembershipDecision::Denied)
+                if allow_authority
+                    && token_owner.is_none()
+                    && named_authority(state, community, pubkey_bytes)
+                        .await
+                        .unwrap_or(false) =>
+            {
+                restricted = true;
+                None
+            }
             Ok(MembershipDecision::Denied) => {
                 return Err((
                     AuthReason::NotRelayMember,
@@ -465,6 +545,8 @@ pub mod relay_members {
         let recorded = token_owner.or(owner).or_else(|| {
             extract_nip_oa_owner(pubkey_bytes, auth_tag_header, signed_auth_created_at)
         });
+        // A restricted authority is no community principal to link an owner to.
+        let recorded = recorded.filter(|_| !restricted);
         if let Some(recorded) = recorded {
             let Ok(agent) = nostr::PublicKey::from_slice(pubkey_bytes) else {
                 return Err((
@@ -496,7 +578,7 @@ pub mod relay_members {
                 }
             }
         }
-        Ok(recorded)
+        Ok((recorded, restricted))
     }
 
     /// Refuse a community-banned principal (own ban or its agent owner's) on

@@ -85,7 +85,7 @@ pub async fn handle_admitted_req(
     state: Arc<AppState>,
 ) {
     let mut access = crate::access::ReadLog::req(&conn, &sub_id, &filters);
-    let (conn_id, pubkey, token_channel_ids) = {
+    let (conn_id, pubkey, token_channel_ids, authority_only) = {
         match conn.auth_state_snapshot() {
             AuthState::Authenticated(ctx) => {
                 if !ctx.scopes.is_empty() && !ctx.scopes.contains(&Scope::MessagesRead) {
@@ -102,7 +102,12 @@ pub async fn handle_admitted_req(
                     return;
                 }
 
-                (conn.conn_id, ctx.pubkey.to_bytes(), ctx.channel_ids.clone())
+                (
+                    conn.conn_id,
+                    ctx.pubkey.to_bytes(),
+                    ctx.channel_ids.clone(),
+                    crate::api::relay_members::is_authority_only(&ctx.scopes),
+                )
             }
             _ => {
                 super::close::refuse_if_owner_with_notice(
@@ -120,6 +125,27 @@ pub async fn handle_admitted_req(
         }
     };
     let pubkey_bytes = pubkey.to_vec();
+
+    // A key admitted only as a channel's named membership authority (NIP-MA)
+    // reads that channel's metadata and member list, through the grants below,
+    // and nothing else: any other kind is refused as to any non-member.
+    if authority_only
+        && !filters
+            .iter()
+            .all(super::membership_authority::authority_only_may_read_filter)
+    {
+        super::close::refuse_if_owner_with_notice(
+            &sub_id,
+            owner,
+            super::membership_authority::NOT_A_RELAY_MEMBER,
+            super::membership_authority::NOT_A_RELAY_MEMBER,
+            &conn,
+            &state,
+        )
+        .await;
+        access.deny("not_relay_member");
+        return;
+    }
 
     // A live mention subscription (see `crate::addressed`): validate it and
     // match on the filter without its opt-in marker, which events do not carry.
@@ -320,6 +346,7 @@ pub async fn handle_admitted_req(
         conn.tenant.community(),
         &pubkey_bytes,
         filters.iter(),
+        authority_only,
     )
     .await
     {
@@ -353,6 +380,13 @@ pub async fn handle_admitted_req(
         .flat_map(super::system_channels::named_channels)
         .filter(|channel| group_metadata_channels.contains(channel))
         .collect();
+    // It has no channel access of its own: whatever the membership rows or the
+    // open-channel rules would have given it is dropped, so only the grants
+    // below reach anything.
+    if authority_only {
+        accessible_channels.clear();
+        named_only = Default::default();
+    }
     let authorized_requested_channels = requested_channel_ids.as_ref().map(|requested| {
         let authorized: HashSet<_> = accessible_channels
             .iter()
@@ -608,6 +642,37 @@ pub async fn handle_admitted_req(
     // addressed holder records it, so a link-loss sweep retires only holders
     // promised delivery on an older epoch.
     let link_at_claim = *state.pubsub.link_state().borrow();
+    // The lists this reader may read without the channel (NIP-MA), looked up
+    // once when any filter reads kind:39002, like the metadata above.
+    let member_list_channels = match resolve_member_list_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        authority_only,
+    )
+    .await
+    {
+        Ok(channels) => within_token_scope(channels, token_channel_ids.as_deref()),
+        Err(e) => {
+            warn!(
+                conn_id = %conn_id,
+                sub_id = %sub_id,
+                error_kind = %e.kind(),
+                "Member list lookup failed"
+            );
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some(history_read_closed_reason(&e, addressed)),
+                &conn,
+                &state,
+            )
+            .await;
+            access.error("database_error");
+            return;
+        }
+    };
     let live_filters = filters
         .iter()
         .map(|filter| {
@@ -625,6 +690,7 @@ pub async fn handle_admitted_req(
                     &named_only,
                     live_names,
                     &group_metadata_channels,
+                    &member_list_channels,
                 )
             };
             (filter.clone(), scope)
@@ -721,6 +787,7 @@ pub async fn handle_admitted_req(
                 // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
                 params.reader = Some(pubkey_bytes.clone());
                 grant_group_metadata(&mut params, filter, &group_metadata_channels, &filter_scope);
+                grant_member_lists(&mut params, &member_list_channels);
                 (idx, per_filter_channel, params)
             })
             .collect();
@@ -728,6 +795,10 @@ pub async fn handle_admitted_req(
         let admits_group_metadata: Vec<bool> = filter_queries
             .iter()
             .map(|(_, _, params)| params.admits_group_metadata())
+            .collect();
+        let admits_member_lists: Vec<bool> = filter_queries
+            .iter()
+            .map(|(_, _, params)| params.admits_member_lists())
             .collect();
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
@@ -847,12 +918,15 @@ pub async fn handle_admitted_req(
                 }
 
                 if let Some(ch_id) = stored.channel_id {
-                    // A kind:39000 the reader may read without reading the
-                    // channel (NIP-MA) was admitted by the query itself.
-                    let metadata_admitted = admits_group_metadata[idx]
-                        && stored.event.kind.as_u16() as u32
-                            == buzz_core::kind::KIND_NIP29_GROUP_METADATA;
-                    if !filter_scope.contains(&ch_id) && !metadata_admitted {
+                    // A kind:39000 or a member list the reader may read without
+                    // reading the channel (NIP-MA) was admitted by the query
+                    // itself.
+                    let kind = stored.event.kind.as_u16() as u32;
+                    let admitted = (admits_group_metadata[idx]
+                        && kind == buzz_core::kind::KIND_NIP29_GROUP_METADATA)
+                        || (admits_member_lists[idx]
+                            && kind == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS);
+                    if !filter_scope.contains(&ch_id) && !admitted {
                         continue;
                     }
                 }
@@ -1570,6 +1644,7 @@ pub(crate) async fn resolve_group_metadata_channels<'a>(
     community: buzz_core::CommunityId,
     reader: &[u8],
     mut filters: impl Iterator<Item = &'a Filter>,
+    authority_only: bool,
 ) -> Result<Vec<uuid::Uuid>, buzz_db::DbError> {
     if !filters.any(filter_reads_group_metadata) {
         return Ok(Vec::new());
@@ -1577,10 +1652,14 @@ pub(crate) async fn resolve_group_metadata_channels<'a>(
     let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
         return Ok(Vec::new());
     };
-    state
-        .db
-        .group_metadata_channels(buzz_db::Scope::User(community, reader))
-        .await
+    let scope = buzz_db::Scope::User(community, reader);
+    // A key admitted only as a channel's named authority (NIP-MA) reads the
+    // metadata of every channel it is the authority of, open or private (an
+    // open channel's is readable by members, which it is not), and no other.
+    if authority_only {
+        return state.db.authority_channels(scope).await;
+    }
+    state.db.group_metadata_channels(scope).await
 }
 
 /// `channels` narrowed to what a channel-scoped token may touch. The channels
@@ -1635,6 +1714,52 @@ pub(crate) fn grant_group_metadata(
     query.group_metadata_channels = granted;
 }
 
+/// Whether `filter` asks for kind:39002, a channel's member list.
+pub(crate) fn filter_reads_member_lists(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS)
+    })
+}
+
+/// The channels whose member list `reader` may read without reading the
+/// channel (NIP-MA, see `Db::member_list_channels`), looked up once for a
+/// request when any of its `filters` reads kind:39002; empty otherwise, with no
+/// lookup. Pass the result to [`grant_member_lists`] for each query built from
+/// those filters.
+pub(crate) async fn resolve_member_list_channels<'a>(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
+    mut filters: impl Iterator<Item = &'a Filter>,
+    authority_only: bool,
+) -> Result<Vec<uuid::Uuid>, buzz_db::DbError> {
+    if !filters.any(filter_reads_member_lists) {
+        return Ok(Vec::new());
+    }
+    let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
+        return Ok(Vec::new());
+    };
+    let scope = buzz_db::Scope::User(community, reader);
+    let mut channels = state.db.member_list_channels(scope.clone()).await?;
+    // A key admitted only as a channel's named authority (NIP-MA) reads the
+    // lists of the channels it is the authority of, not those of a channel it
+    // was removed from. The authority arm keeps its writer exclusion.
+    if authority_only {
+        let own = state.db.authority_channels(scope).await?;
+        channels.retain(|channel| own.contains(channel));
+    }
+    Ok(channels)
+}
+
+/// Let `query` read the kind:39002 of `channels` (see
+/// [`resolve_member_list_channels`]) past its channel scope. Only a query that
+/// reads kind:39002 uses them, and only for that kind.
+pub(crate) fn grant_member_lists(query: &mut EventQuery, channels: &[uuid::Uuid]) {
+    query.member_list_channels = channels.to_vec();
+}
+
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
 ///
 /// Each filter is queried independently so that per-filter `limit` and time
@@ -1684,6 +1809,12 @@ fn filter_to_query_params(
 
     // Push author filter into SQL. Single-author uses the indexed `pubkey` column;
     // multi-author uses the `authors` IN-list pushdown added in the pure-nostr PR.
+    //
+    // A group-state read without `authors` defaults to the relay's key, which
+    // signed every such row but one: a channel with a membership authority has
+    // that key's kind:39002 as its member list (NIP-MA), so a read that wants
+    // kind:39002 matches it too.
+    let reads_member_lists = filter_reads_member_lists(filter);
     let (pubkey, authors) = match filter.authors.as_ref() {
         Some(a) if a.len() == 1 => (a.iter().next().map(|pk| pk.to_bytes().to_vec()), None),
         Some(a) if !a.is_empty() => (
@@ -1699,6 +1830,8 @@ fn filter_to_query_params(
         }
         _ => (None, None),
     };
+    let pubkey_is_relay_default =
+        filter.authors.is_none() && super::system_channels::filter_is_group_state_only(filter);
 
     // Push event IDs into SQL via the `ids` IN-list pushdown.
     let ids = filter.ids.as_ref().and_then(|id_set| {
@@ -1805,6 +1938,7 @@ fn filter_to_query_params(
         channel_id,
         kinds,
         pubkey,
+        authority_lists: pubkey_is_relay_default && reads_member_lists,
         since,
         until,
         limit: Some(limit),
@@ -4376,6 +4510,13 @@ mod tests {
             );
             assert_eq!(q.pubkey.as_ref(), Some(&relay), "kinds {kinds}");
             assert_eq!(q.authors, None, "kinds {kinds}");
+            // Only a read that wants kind:39002 also matches an authority
+            // channel's list (NIP-MA).
+            assert_eq!(
+                q.authority_lists,
+                kinds.as_array().is_some_and(|k| k.contains(&39002.into())),
+                "kinds {kinds}"
+            );
         }
 
         let named = query_params(
@@ -4385,6 +4526,13 @@ mod tests {
         );
         assert_ne!(named.pubkey.as_ref(), Some(&relay), "named author wins");
         assert!(named.pubkey.is_some());
+        assert!(!named.authority_lists, "a named author reads only its own");
+        let named_lists = query_params(
+            &parse(serde_json::json!({"kinds": [39002], "authors": [author]})),
+            None,
+            community,
+        );
+        assert!(!named_lists.authority_lists);
 
         for other in [
             serde_json::json!({"kinds": [39000, 1], "#d": ["a"]}),
@@ -4394,6 +4542,7 @@ mod tests {
             let q = query_params(&parse(other.clone()), None, community);
             assert_eq!(q.pubkey, None, "{other}");
             assert_eq!(q.authors, None, "{other}");
+            assert!(!q.authority_lists, "{other}");
         }
     }
 
