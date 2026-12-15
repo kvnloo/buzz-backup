@@ -9,14 +9,55 @@
 //! removes it. Only the operator's moderation or the requester's account
 //! deletion does.
 
-use buzz_core::CommunityId;
+use buzz_core::{CommunityId, StoredEvent};
 use buzz_datastore_tracing::datastore_span;
 use uuid::Uuid;
 
-use crate::channel_members::lock_channel_for_member_put;
+use crate::channel::ChannelRecord;
+use crate::channel_members::{lock_channel_for_member_put, select_active_members, MemberRecord};
 use crate::error::{DbError, Result};
 use crate::store::membership_authority_lists::prune_lists;
 use crate::{CommunityTx, Db, Scope};
+
+/// What a request is judged against, read under the channel's locks: the
+/// channel row and its active members, writers included. The roster is the
+/// authority's current list, because only a list changes it.
+#[derive(Debug, Clone)]
+pub struct LockedChannel {
+    /// The channel row.
+    pub channel: ChannelRecord,
+    /// Everyone with an active membership row.
+    pub roster: Vec<MemberRecord>,
+}
+
+/// What the relay's checks decided for a request that passed them.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum RequestVerdict {
+    /// Store it as pending.
+    Store,
+    /// It would change nothing (the person is already on the list, or
+    /// already off it): the sender gets its `OK` and nothing is stored.
+    NoOp,
+}
+
+/// How a request ended.
+#[derive(Debug)]
+pub enum RequestWrite {
+    /// Stored as pending, with its event.
+    Stored(Box<StoredEvent>),
+    /// The event was already stored. Nothing changed.
+    Duplicate(Box<StoredEvent>),
+    /// It would change nothing. Nothing was stored.
+    NoOp,
+    /// A check refused it, with the client-visible reason. Nothing was stored.
+    Refused(String),
+    /// The key already has the most pending requests the channel allows.
+    Capped,
+    /// The channel is gone or has no membership authority. Nothing was stored.
+    NotAuthorityChannel,
+    /// The channel is archived: it takes no new requests. Nothing was stored.
+    Archived,
+}
 
 /// What the relay holds about a stored request.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -179,6 +220,113 @@ const REQUEST_READ_CHANNELS_SQL: &str = "SELECT c.id, TRUE FROM channels c \
                     SELECT m.channel_id FROM event_mentions m \
                     WHERE m.community_id = $1 AND m.pubkey_hex = $3 AND m.event_kind = 9023)";
 
+/// Store `event`, a kind:9000, 9001, 9021 or 9022, as a pending request of
+/// `channel_id`, in one transaction. Every refusal rolls back, so nothing is
+/// stored partway.
+///
+/// The locks are the ones a member put takes (the membership lock, the shared
+/// TTL lock, the channel row), in the channel lock order. The event is stored
+/// first, so a second copy waits for the first and then finds it stored
+/// ([`RequestWrite::Duplicate`]). Then the channel and its roster are read
+/// under the locks and handed to `check`, which is the single decision: a list
+/// that lands between the relay's reads and this write is seen by it, and a
+/// decision cannot be made on a stale roster. The key's pending requests are
+/// counted last, and the request's row records `after_seq`, the place of the
+/// channel's current list, which only a later list can settle it from.
+pub(crate) async fn store_request(
+    pool: &sqlx::PgPool,
+    push_enqueue: Option<crate::runtime::push_enqueue::PushEnqueue>,
+    community_id: CommunityId,
+    channel_id: Uuid,
+    event: &nostr::Event,
+    cap: u32,
+    check: impl FnOnce(&LockedChannel) -> std::result::Result<RequestVerdict, String>,
+) -> Result<RequestWrite> {
+    let mut tx = crate::begin_community_event_write_transaction(
+        pool,
+        crate::WriteScope::Channel(community_id, channel_id),
+        crate::observability::WriterOperation::EventWrite,
+    )
+    .await?;
+    tx.set_push_enqueue(push_enqueue);
+    match lock_channel_for_member_put(&mut tx, channel_id).await {
+        Ok(_) => {}
+        Err(DbError::ChannelNotFound(_)) => {
+            tx.rollback().await?;
+            return Ok(RequestWrite::NotAuthorityChannel);
+        }
+        Err(error) => return Err(error),
+    }
+
+    let (stored, inserted) =
+        crate::event::insert_event_with_thread_metadata_tx(&mut tx, event, Some(channel_id), None)
+            .await?;
+    if !inserted {
+        tx.rollback().await?;
+        return Ok(RequestWrite::Duplicate(Box::new(stored)));
+    }
+    crate::insert_mentions_in_transaction(&mut tx, event, Some(channel_id)).await?;
+
+    let channel =
+        match crate::channel_members::get_channel_in(tx.conn(), community_id, channel_id).await {
+            Ok(channel) => channel,
+            Err(DbError::ChannelNotFound(_)) => {
+                tx.rollback().await?;
+                return Ok(RequestWrite::NotAuthorityChannel);
+            }
+            Err(error) => return Err(error),
+        };
+    if channel.membership_authority.is_none() {
+        tx.rollback().await?;
+        return Ok(RequestWrite::NotAuthorityChannel);
+    }
+    if channel.archived_at.is_some() {
+        tx.rollback().await?;
+        return Ok(RequestWrite::Archived);
+    }
+    let roster = select_active_members(tx.conn(), community_id, channel_id).await?;
+    match check(&LockedChannel { channel, roster }) {
+        Err(reason) => {
+            tx.rollback().await?;
+            return Ok(RequestWrite::Refused(reason));
+        }
+        Ok(RequestVerdict::NoOp) => {
+            tx.rollback().await?;
+            return Ok(RequestWrite::NoOp);
+        }
+        Ok(RequestVerdict::Store) => {}
+    }
+
+    let author = event.pubkey.to_bytes();
+    let pending: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM membership_authority_requests \
+         WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 AND decision_id IS NULL",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(author.as_slice())
+    .fetch_one(tx.conn())
+    .await?;
+    if pending >= i64::from(cap) {
+        tx.rollback().await?;
+        return Ok(RequestWrite::Capped);
+    }
+    sqlx::query(
+        "INSERT INTO membership_authority_requests \
+         (community_id, channel_id, request_id, pubkey, after_seq) \
+         SELECT $1, $2, $3, $4, COALESCE(MAX(seq), 0) FROM membership_authority_lists \
+         WHERE community_id = $1 AND channel_id = $2",
+    )
+    .bind(community_id.as_uuid())
+    .bind(channel_id)
+    .bind(event.id.as_bytes().as_slice())
+    .bind(author.as_slice())
+    .execute(tx.conn())
+    .await?;
+    tx.commit().await?;
+    Ok(RequestWrite::Stored(Box::new(stored)))
+}
+
 impl Db {
     /// The channels the user may read requests and decisions of outside its
     /// usual scope ([`RequestReads`]).
@@ -275,6 +423,32 @@ impl Db {
             );
         }
         Ok(readers)
+    }
+
+    /// Store `event` as a pending request of the channel (see
+    /// [`store_request`]'s rules), judged by `check` under the channel's locks.
+    /// `cap` is the most pending requests one key may hold in the channel.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "store_membership_request", system = "postgresql")]
+    pub async fn store_membership_request(
+        &self,
+        scope: Scope,
+        event: &nostr::Event,
+        cap: u32,
+        check: impl FnOnce(&LockedChannel) -> std::result::Result<RequestVerdict, String> + Send,
+    ) -> Result<RequestWrite> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        store_request(
+            &self.pool,
+            self.push_enqueue.clone(),
+            community_id,
+            channel_id,
+            event,
+            cap,
+            check,
+        )
+        .await
     }
 
     /// The row of request `request_id` in the channel, `None` when the

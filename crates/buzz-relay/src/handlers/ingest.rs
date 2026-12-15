@@ -3606,24 +3606,19 @@ async fn ingest_event_in_mode(
         }
     }
 
-    // A channel with a membership authority (NIP-MA) changes membership only
-    // by its authority's own list. Put user, remove user, join and leave are
-    // refused for anyone who got past the gate above. A private channel still
-    // takes no kind:9021, which keeps its own refusal below.
-    if matches!(
+    // In a channel with a membership authority (NIP-MA), put user, remove
+    // user, join and leave are requests: they run every gate the same event
+    // runs in any channel, then are stored for the authority to decide and
+    // never applied (see `membership_request`).
+    let authority_request = matches!(
         kind_u32,
         KIND_NIP29_PUT_USER
             | KIND_NIP29_REMOVE_USER
             | KIND_NIP29_JOIN_REQUEST
             | KIND_NIP29_LEAVE_REQUEST
-    ) && channel_row.as_ref().is_some_and(|channel| {
-        channel.membership_authority.is_some()
-            && !(kind_u32 == KIND_NIP29_JOIN_REQUEST && channel.visibility == "private")
-    }) {
-        return Err(IngestError::Rejected(
-            super::membership_authority::membership_set_by_authority(),
-        ));
-    }
+    ) && channel_row
+        .as_ref()
+        .is_some_and(|channel| channel.membership_authority.is_some());
 
     // Handled directly — these mutate relay_members and do NOT get stored.
     // The handler enforces the durable community ban itself: the write-path
@@ -3748,7 +3743,10 @@ async fn ingest_event_in_mode(
 
     // kind:9000 is checked person by person; the plan carries each result
     // to `persist_put_user`, which stores the event and applies it.
-    let put_user = if kind_u32 == KIND_NIP29_PUT_USER {
+    let put_user = if authority_request {
+        // Checked once, under the channel's locks, when it is stored.
+        None
+    } else if kind_u32 == KIND_NIP29_PUT_USER {
         Some(
             crate::handlers::side_effects::validate_put_user(tenant, &event, state)
                 .await
@@ -3817,7 +3815,9 @@ async fn ingest_event_in_mode(
         // A member may still leave an archived channel by themselves.
         let is_self_departure = crate::handlers::side_effects::is_self_departure(&event);
 
-        if !checks_archive_in_write && !is_self_departure {
+        // A request is stored, not applied, so a leave is no exception: no
+        // request is stored while the channel is archived.
+        if !checks_archive_in_write && !(is_self_departure && !authority_request) {
             if let Some(channel) = &channel_row {
                 if channel.archived_at.is_some() {
                     return Err(match target_denial {
@@ -4498,6 +4498,28 @@ async fn ingest_event_in_mode(
         )
         .await
         .map_err(|e| IngestError::Internal(format!("error: deletion failed: {e}")))?
+    } else if authority_request {
+        // Stored for the authority to decide; nothing is applied and nobody is
+        // told. A request that would change nothing is answered and dropped.
+        let (Some(ch_id), Some(channel)) = (channel_id, channel_row.as_ref()) else {
+            return Err(IngestError::Rejected("invalid: channel not found".into()));
+        };
+        debug_assert_eq!(channel.id, ch_id);
+        match super::membership_request::store(tenant, state, &event, channel).await? {
+            super::membership_request::Outcome::Pending { stored, inserted } => {
+                if inserted {
+                    message = super::membership_request::PENDING.into();
+                }
+                (*stored, inserted)
+            }
+            super::membership_request::Outcome::NoOp => {
+                return Ok(IngestResult {
+                    event_id: event_id_hex,
+                    accepted: true,
+                    message: String::new(),
+                });
+            }
+        }
     } else if let Some(plan) = put_user {
         // One commit stores the event and applies its membership changes. A
         // failure stores nothing, so the client is told and can resend it.
@@ -4756,6 +4778,7 @@ async fn ingest_event_in_mode(
     // These commands applied their changes in the insert's own transaction.
     let persisted_atomically = workflow_deletion
         || atomic_deletion
+        || authority_request
         || kind_u32 == KIND_NIP29_PUT_USER
         || kind_u32 == KIND_NIP29_REMOVE_USER
         || kind_u32 == KIND_NIP29_EDIT_METADATA

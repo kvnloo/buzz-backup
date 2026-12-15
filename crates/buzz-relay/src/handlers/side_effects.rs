@@ -2120,18 +2120,18 @@ async fn handle_kind0_profile(
 pub(crate) const MAX_PUT_USER_TARGETS: usize = 100;
 
 /// One person a kind:9000 names.
-struct PutUserTarget {
-    pubkey: Vec<u8>,
+pub(crate) struct PutUserTarget {
+    pub(crate) pubkey: Vec<u8>,
     /// `None` asks for no role change: an active member keeps their role, and
     /// a new member gets the channel's `join_role`. Defaulting to Member made a
     /// bare self-targeted PUT_USER silently demote an owner.
-    role: Option<MemberRole>,
+    pub(crate) role: Option<MemberRole>,
 }
 
 /// The people a kind:9000 names, in tag order without repeats. As in NIP-29,
 /// each `["p", pubkey, role]` may carry its own role; the event's `role` tag
 /// is the fallback.
-fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
+pub(crate) fn put_user_targets(event: &Event) -> anyhow::Result<Vec<PutUserTarget>> {
     let parse_role = |value: &str| {
         value
             .parse::<MemberRole>()
@@ -2287,7 +2287,7 @@ pub(crate) async fn validate_put_user(
 
 /// What a kind:9000 did for each person it named, as hex pubkeys.
 #[derive(Default)]
-struct PutUserReport {
+pub(crate) struct PutUserReport {
     added: Vec<String>,
     /// Already active members whose role changed.
     updated: Vec<String>,
@@ -2298,7 +2298,7 @@ struct PutUserReport {
 }
 
 impl PutUserReport {
-    fn reject(&mut self, pubkey: &[u8], reason: String) {
+    pub(crate) fn reject(&mut self, pubkey: &[u8], reason: String) {
         let pubkey = hex::encode(pubkey);
         match self.rejected.iter_mut().find(|(seen, _)| *seen == reason) {
             Some((_, pubkeys)) => pubkeys.push(pubkey),
@@ -2309,7 +2309,7 @@ impl PutUserReport {
     /// The OK message: `members: ` and a JSON object of the non-empty lists.
     /// Grouping refusals by reason keeps 100 people well under a client's
     /// receipt size limit.
-    fn message(&self) -> String {
+    pub(crate) fn message(&self) -> String {
         let mut report = serde_json::Map::new();
         for (key, pubkeys) in [
             ("added", &self.added),
@@ -2532,7 +2532,9 @@ fn put_refusal_reason(error: buzz_db::DbError) -> String {
     }
 }
 
-async fn has_agent_removal_authority(
+/// Whether `actor` owns the agent `agent` or is its active admin delegate: the
+/// authority a member without a role needs to remove it.
+pub(crate) async fn has_agent_removal_authority(
     state: &AppState,
     community: buzz_core::CommunityId,
     agent: &[u8],
