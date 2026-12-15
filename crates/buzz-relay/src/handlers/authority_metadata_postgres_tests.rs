@@ -497,9 +497,12 @@ async fn a_reader_with_no_authority_channel_pays_no_read_for_the_grants() {
                     community,
                     &reader,
                     filters.iter(),
-                    &access,
-                    &implicit,
-                    &[],
+                    crate::handlers::req::OwnChannels {
+                        access: &access,
+                        implicit: &implicit,
+                        named_only: &[],
+                    },
+                    false,
                 )
                 .await
             }
