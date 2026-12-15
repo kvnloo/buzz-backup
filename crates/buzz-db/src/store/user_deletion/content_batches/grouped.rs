@@ -186,6 +186,7 @@ async fn children(
     let dependent = match table {
         "push_leases" => "EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=decode(w.row_key->>'author','hex') AND installation_id=w.row_key->>'installation_id')",
         "events" => "EXISTS(SELECT 1 FROM event_mentions WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
+            OR EXISTS(SELECT 1 FROM membership_authority_requests WHERE community_id=$1 AND request_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_match_queue WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))
             OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND event_id=decode(w.row_key->>'id','hex'))",
@@ -476,15 +477,16 @@ pub(in crate::store::user_deletion) async fn remains(
     targets: &[Vec<u8>],
     relay: Option<&str>,
 ) -> Result<bool> {
-    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1
-    let query = format!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored WHERE kind=ANY($4))
+    // scope-lint: manual: authored.sql has e.community_id=$1; every EXISTS has community_id=$1; content_selected! joins on request.community_id=e.community_id
+    let query = format!(concat!("WITH authored AS ({}) SELECT EXISTS(SELECT 1 FROM authored e WHERE ", content_selected!("e"), ")
         OR EXISTS(SELECT 1 FROM reactions WHERE community_id=$1 AND pubkey=ANY($2))
         OR EXISTS(SELECT 1 FROM push_leases WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM push_wake_outbox WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM scheduled_sends WHERE community_id=$1 AND author=ANY($2))
         OR EXISTS(SELECT 1 FROM operator_listener_outbox WHERE community_id=$1 AND (target_pubkey=ANY($2) OR listener_pubkey=ANY($2)))
         OR EXISTS(SELECT 1 FROM channel_heads WHERE community_id=$1 AND head_pubkey=ANY($2))
-        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))",include_str!("authored.sql"));
+        OR EXISTS(SELECT 1 FROM thread_heads WHERE community_id=$1 AND activity_pubkey=ANY($2))"),include_str!("authored.sql"));
+    // scope-lint: manual: authored.sql has e.community_id=$1; content_selected! joins on request.community_id=e.community_id
     let remains: bool = sqlx::query_scalar(sqlx::AssertSqlSafe(query))
         .bind(community)
         .bind(targets)

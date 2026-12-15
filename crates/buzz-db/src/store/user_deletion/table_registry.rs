@@ -156,9 +156,8 @@ pub const TABLE_POLICIES: &[TableEntry] = &[
          Their members arrays hold users' keys and are kept on purpose: the lists are \
          authority-signed, like its kind:39002, so a deleted key stays on them until the \
          authority republishes. Pruned as requests settle."),
-    t("membership_authority_requests", Pending, &[],
-        "No membership request is stored yet; purge_content deletes the user's requests \
-         once requests are stored."),
+    t("membership_authority_requests", Handled, &[PurgeContent],
+        "Delete the user's pending and decided membership requests with their events."),
     t("moderation_actions", Keep, &[],
         "Moderation and enforcement history."),
     t("moderation_reports", Keep, &[],
