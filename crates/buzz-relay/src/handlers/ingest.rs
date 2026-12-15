@@ -25,8 +25,8 @@ use buzz_core::kind::{
     KIND_MEMBER_ADDED_NOTIFICATION, KIND_MEMBER_REMOVED_NOTIFICATION, KIND_MODERATION_BAN,
     KIND_MODERATION_RESOLVE_REPORT, KIND_MODERATION_TIMEOUT, KIND_MODERATION_UNBAN,
     KIND_MODERATION_UNTIMEOUT, KIND_MUTE_LIST, KIND_NIP29_CREATE_GROUP, KIND_NIP29_DELETE_EVENT,
-    KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_JOIN_REQUEST,
-    KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
+    KIND_NIP29_DELETE_GROUP, KIND_NIP29_EDIT_METADATA, KIND_NIP29_GROUP_MEMBERS,
+    KIND_NIP29_JOIN_REQUEST, KIND_NIP29_LEAVE_REQUEST, KIND_NIP29_PUT_USER, KIND_NIP29_REMOVE_USER,
     KIND_NIP43_LEAVE_REQUEST, KIND_NIP65_RELAY_LIST_METADATA, KIND_PERSONA, KIND_PIN_LIST,
     KIND_PIN_MESSAGE, KIND_PRESENCE_UPDATE, KIND_PRIVATE_MANAGED_AGENT, KIND_PRODUCT_FEEDBACK,
     KIND_PROFILE, KIND_PROJECT, KIND_REACTION, KIND_READ_STATE, KIND_REPORT, KIND_SOLO_MEMBER_ROLE,
@@ -3115,7 +3115,11 @@ async fn ingest_event_in_mode(
         )));
     }
 
-    if buzz_core::kind::is_relay_only_kind(kind_u32) {
+    // Kind:39002 passes this gate so that an authority's member list can reach
+    // its own route (NIP-MA), which runs after the signature check below and
+    // refuses with this same message every list that is not one. The general
+    // writers never see a kind:39002 from a client.
+    if buzz_core::kind::is_relay_only_kind(kind_u32) && kind_u32 != KIND_NIP29_GROUP_MEMBERS {
         return Err(IngestError::Rejected("restricted: relay-only kind".into()));
     }
 
@@ -3223,10 +3227,26 @@ async fn ingest_event_in_mode(
         ));
     }
 
+    // A kind:39002 is only ever an authority's member list for a channel that
+    // names that authority; anything else is the relay-only kind it always was.
+    let authority_list_channel = if kind_u32 == KIND_NIP29_GROUP_MEMBERS {
+        if !matches!(mode, IngestMode::Live) {
+            return Err(IngestError::Rejected("restricted: relay-only kind".into()));
+        }
+        Some(super::membership_authority::list_channel(tenant, state, &event).await?)
+    } else {
+        None
+    };
+
     let pin_command = matches!(kind_u32, KIND_PIN_MESSAGE | KIND_UNPIN_MESSAGE);
-    let required = match required_scope_for_kind(kind_u32, &event) {
-        Ok(scope) => scope,
-        Err(msg) => return Err(IngestError::Rejected(msg.into())),
+    let required = match authority_list_channel {
+        // A member list sets who is in the channel: the scope of kind:9000
+        // and kind:9001.
+        Some(_) => Scope::AdminChannels,
+        None => match required_scope_for_kind(kind_u32, &event) {
+            Ok(scope) => scope,
+            Err(msg) => return Err(IngestError::Rejected(msg.into())),
+        },
     };
     // NIP-43: relay admin commands are global — channel-scoped tokens cannot
     // issue them even if the event has no `h` tag (is_global_only_kind strips
@@ -3257,6 +3277,25 @@ async fn ingest_event_in_mode(
         || (kind_u32 == KIND_AGENT_ROLE_GRANT && super::agent_grant::is_retirement(&event));
     enforce_write_restriction_for_action(state, tenant, auth.pubkey(), allowed_during_timeout)
         .await?;
+
+    // The authority's list takes its own route: it is no channel write by a
+    // member (the authority need not be one), it is applied, not stored and
+    // side-effected afterwards, and no channel gate below applies to it.
+    if let Some(channel) = authority_list_channel {
+        check_token_channel_access(&auth, channel).map_err(IngestError::AuthFailed)?;
+        let accepted =
+            super::membership_authority::accept_list(tenant, state, &event, channel).await?;
+        emit(
+            tracer,
+            TraceAction::WriteInsert {
+                msg_id: msg_id_label(event.id.as_bytes()),
+                channel: channel_label(channel),
+                claimed_community: claimed_community_from_event(&event),
+            },
+            state_for_request(tenant, auth.pubkey()),
+        );
+        return Ok(accepted);
+    }
 
     let migration_write = matches!(kind_u32, KIND_NIP29_CREATE_GROUP | KIND_NIP29_PUT_USER)
         && crate::admission::migration::is_labeled(&event);

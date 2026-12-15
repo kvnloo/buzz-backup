@@ -66,6 +66,8 @@ pub mod ingest;
 pub mod media_access;
 pub(crate) mod membership_authority;
 #[cfg(test)]
+mod membership_authority_list_postgres_tests;
+#[cfg(test)]
 mod membership_authority_postgres_tests;
 #[cfg(test)]
 mod membership_notice_postgres_tests;
