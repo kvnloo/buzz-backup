@@ -149,6 +149,25 @@ pub async fn handle_count(
         }
     };
 
+    // The lists this reader may read without the channel (NIP-MA), looked up
+    // once when any filter counts kind:39002.
+    let member_list_channels = match super::req::resolve_member_list_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+    )
+    .await
+    {
+        Ok(channels) => channels,
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Member list lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
     // Off-mode: proceed unconditionally.
@@ -252,6 +271,7 @@ pub async fn handle_count(
             super::req::apply_channel_scope_to_query(&mut query, filter, ch_id, &filter_scope);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_member_lists(&mut query, &member_list_channels);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -338,6 +358,7 @@ pub async fn handle_count(
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
             super::req::grant_group_metadata(&mut query, &group_metadata_channels);
+            super::req::grant_member_lists(&mut query, &member_list_channels);
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

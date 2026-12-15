@@ -1,10 +1,11 @@
 -- The channels that name a membership authority (NIP-MA), by community and
--- authority. A reader of a channel's kind:39000 looks these up on every
--- kind:39000 read to find the private channels it may read without being a
--- member, as their authority (`Db::group_metadata_channels` in
--- crates/buzz-db/src/store/authority_metadata.rs). Without this index that
--- read walks every channel of the community to find the few that have an
--- authority. The partial index holds only those rows, so it stays tiny.
+-- authority. A reader of a channel's kind:39000 or kind:39002 looks these up
+-- on every such read to find the channels it may read without being a member
+-- (`Db::group_metadata_channels` in
+-- crates/buzz-db/src/store/authority_metadata.rs, `Db::member_list_channels`
+-- in crates/buzz-db/src/store/membership_authority.rs). Without this index
+-- those reads walk every channel of the community to find the few that have
+-- an authority. The partial index holds only those rows, so it stays tiny.
 -- Additive and expand-only: the running relay ignores it.
 --
 -- Rollout: build the index concurrently first, then apply this migration,

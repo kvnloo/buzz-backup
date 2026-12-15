@@ -17,7 +17,7 @@ use buzz_db::membership_authority::AuthorityListWrite;
 use nostr::{Event, PublicKey};
 use uuid::Uuid;
 
-use super::event::dispatch_persistent_event;
+use super::event::deliver_persistent_event;
 use super::ingest::{IngestError, IngestResult};
 use crate::state::AppState;
 
@@ -159,13 +159,14 @@ pub(crate) async fn accept_list(
     for pubkey in applied.changes.pubkeys() {
         state.invalidate_membership(tenant, channel_id, pubkey);
     }
-    dispatch_persistent_event(
+    // Awaited, so the list reaches the subscribers it removed before they are
+    // closed below, and each of them reads the list that removed it.
+    deliver_persistent_event(
         tenant,
         state,
         &applied.stored,
         buzz_core::kind::KIND_NIP29_GROUP_MEMBERS,
         &event.pubkey.to_hex(),
-        None,
     )
     .await;
     super::side_effects::announce_authority_list(

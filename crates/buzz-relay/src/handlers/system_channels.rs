@@ -355,16 +355,19 @@ pub(crate) fn narrow_system_discovery(
 /// opt-in does not receive that channel's live events; its history read is
 /// unchanged. With [`LiveNames::HOnly`], `#d` does not name channels.
 ///
-/// `metadata_channels` are the channels whose kind:39000 the reader may read
-/// without reading the channel (NIP-MA, `Db::group_metadata_channels`). A
-/// filter that reads kind:39000 and names one routes that channel's live
-/// events too; the fan-out gate then lets through only its kind:39000.
+/// `metadata_channels` and `list_channels` are the channels whose kind:39000
+/// and member list (kind:39002) the reader may read without reading the
+/// channel (NIP-MA, `Db::group_metadata_channels` and
+/// `Db::member_list_channels`). A filter that reads that kind and names one
+/// routes that channel's live events too; the fan-out gate then lets through
+/// only that kind.
 pub(crate) fn filter_live_scope(
     filter: &Filter,
     implicit: &[Uuid],
     named_only: &NamedOnlyChannels,
     names: LiveNames,
     metadata_channels: &[Uuid],
+    list_channels: &[Uuid],
 ) -> SubscriptionScope {
     let mut readable: HashSet<Uuid> = filter_channel_scope(filter, implicit, named_only)
         .iter()
@@ -372,6 +375,9 @@ pub(crate) fn filter_live_scope(
         .collect();
     if super::req::filter_reads_group_metadata(filter) {
         readable.extend(metadata_channels);
+    }
+    if super::req::filter_reads_member_lists(filter) {
+        readable.extend(list_channels);
     }
     let named: Vec<Uuid> = match names {
         LiveNames::All => named_channels(filter).collect(),
@@ -578,12 +584,12 @@ mod tests {
         let readable = of_type("system", &[]);
         let by_d = filter(serde_json::json!({"kinds": [39000], "#d": [open.to_string()]}));
         assert_eq!(
-            filter_live_scope(&by_d, &[open], &readable, LiveNames::HOnly, &[]),
+            filter_live_scope(&by_d, &[open], &readable, LiveNames::HOnly, &[], &[]),
             SubscriptionScope::global()
         );
         let by_h = filter(serde_json::json!({"kinds": [9], "#h": [open.to_string()]}));
         assert_eq!(
-            filter_live_scope(&by_h, &[open], &readable, LiveNames::HOnly, &[]),
+            filter_live_scope(&by_h, &[open], &readable, LiveNames::HOnly, &[], &[]),
             SubscriptionScope::channels([open])
         );
     }
@@ -595,8 +601,16 @@ mod tests {
         let system = Uuid::new_v4();
         let implicit = vec![open];
         let readable = of_type("system", &[system]);
-        let live =
-            |json| filter_live_scope(&filter(json), &implicit, &readable, LiveNames::All, &[]);
+        let live = |json| {
+            filter_live_scope(
+                &filter(json),
+                &implicit,
+                &readable,
+                LiveNames::All,
+                &[],
+                &[],
+            )
+        };
 
         // #h: own readable channels, no global topic.
         assert_eq!(

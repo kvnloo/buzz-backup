@@ -65,6 +65,9 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         channel_id,
         kinds,
         pubkey,
+        authority_lists,
+        // Read only for kind:39002, a channel row these lookups never read.
+        member_list_channels: _,
         // Read only for kind:39000, a channel row these lookups never read.
         group_metadata_channels: _,
         since,
@@ -96,6 +99,8 @@ pub(crate) fn lookup_key(query: &EventQuery) -> Option<LookupKey> {
         exact_match,
     } = query;
     let unshareable = channel_id.is_some()
+        // A member list is a channel row; these lookups read channel-less ones.
+        || *authority_lists
         || since.is_some()
         || until.is_some()
         || offset.is_some()

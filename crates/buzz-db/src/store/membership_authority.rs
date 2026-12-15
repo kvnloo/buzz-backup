@@ -361,6 +361,24 @@ async fn write_membership(
     Ok(changes)
 }
 
+/// The channels whose member list a user may read without reading the
+/// channel: [`Db::member_list_channels`]. `$1` is the community, `$2` the user.
+pub(crate) const MEMBER_LIST_CHANNELS_SQL: &str = "SELECT c.id FROM channels c \
+             LEFT JOIN channel_members m ON m.community_id = c.community_id \
+               AND m.channel_id = c.id AND m.pubkey = $2 \
+             WHERE c.community_id = $1 AND c.membership_authority IS NOT NULL \
+               AND c.deleted_at IS NULL \
+               AND ( \
+                 (c.membership_authority = $2 AND NOT COALESCE( \
+                    m.role::text = 'writer' AND (m.removed_at IS NULL OR EXISTS ( \
+                      SELECT 1 FROM events l WHERE l.community_id = c.community_id \
+                        AND l.channel_id = c.id AND l.kind = 39002 \
+                        AND l.deleted_at IS NULL AND l.id = m.removed_by_event)), FALSE)) \
+                 OR (m.removed_at IS NOT NULL AND m.role::text <> 'writer' AND EXISTS ( \
+                      SELECT 1 FROM events l WHERE l.community_id = c.community_id \
+                        AND l.channel_id = c.id AND l.kind = 39002 \
+                        AND l.deleted_at IS NULL AND l.id = m.removed_by_event)))";
+
 impl Db {
     /// Which of `pubkeys` the authority list `list_id` removed from its
     /// channel, other than a key that was a `writer` when it went. A removal
@@ -387,6 +405,70 @@ impl Db {
         .bind(list_id)
         .fetch_all(&self.pool)
         .await?;
+        Ok(rows)
+    }
+
+    /// Whether the channel's authority may read the list `list_id`, which it
+    /// signed: not when the list names it a `writer`, or removed it while it
+    /// was one (a writer reads nothing of the channel, the list included).
+    /// An authority the list does not name reads it, as does one named at
+    /// any other role.
+    ///
+    /// Scope: [`Scope::Channel`].
+    #[datastore_span(name = "authority_may_read_member_list", system = "postgresql")]
+    pub async fn authority_may_read_member_list(
+        &self,
+        scope: Scope,
+        list_id: &[u8],
+        authority: &[u8],
+    ) -> Result<bool> {
+        let (community_id, channel_id) = scope.channel_key()?;
+        let writer: bool = sqlx::query_scalar(
+            "SELECT EXISTS (SELECT 1 FROM channel_members \
+             WHERE community_id = $1 AND channel_id = $2 AND pubkey = $3 \
+               AND role::text = 'writer' \
+               AND (removed_at IS NULL OR removed_by_event = $4))",
+        )
+        .bind(community_id.as_uuid())
+        .bind(channel_id)
+        .bind(authority)
+        .bind(list_id)
+        .fetch_one(&self.pool)
+        .await?;
+        Ok(!writer)
+    }
+
+    /// The channels whose member list (kind:39002) the user may read without
+    /// reading the channel itself (NIP-MA, "Who can read the list"), in one
+    /// query:
+    ///
+    /// - a channel whose membership authority is the user, unless the
+    ///   channel's current list names the user a `writer` or removed it while
+    ///   it was one;
+    /// - a channel whose current list removed the user, unless the user was
+    ///   then a `writer`. A removal by an earlier list does not count: the
+    ///   row records the list that made it.
+    ///
+    /// The read of the list stays on its channel; no other kind of the
+    /// channel is readable through it. Every other reader of the list is a
+    /// member or reads an open channel, and gets it through the channel scope.
+    ///
+    /// Scope: [`Scope::User`].
+    #[datastore_span(name = "member_list_channels", system = "postgresql")]
+    pub async fn member_list_channels(&self, scope: Scope) -> Result<Vec<Uuid>> {
+        let Scope::User(community_id, user) = &scope else {
+            return Err(DbError::InvalidData(
+                "member_list_channels needs a user scope".into(),
+            ));
+        };
+        // `live` is true when `m.removed_by_event` is the channel's current
+        // list. Only channels with an authority are looked at, through the
+        // partial index on them; the user's own row is one primary-key probe.
+        let rows = sqlx::query_scalar(MEMBER_LIST_CHANNELS_SQL)
+            .bind(community_id.as_uuid())
+            .bind(user.to_bytes().as_slice())
+            .fetch_all(&self.pool)
+            .await?;
         Ok(rows)
     }
 
