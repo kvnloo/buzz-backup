@@ -2617,6 +2617,206 @@ pub(crate) async fn persist_remove_user(
     Ok((stored, true))
 }
 
+/// Most people one authority list announces at a time.
+const AUTHORITY_NOTICE_CONCURRENCY: usize = 8;
+
+/// Where a later list may have left a person that an authority list put in a
+/// state this list's live effects act on.
+#[derive(Clone, Copy)]
+enum ListedStanding {
+    /// Not an active member: the list removed the person.
+    Removed,
+    /// An active member at this role.
+    Role(buzz_db::channel::MemberRole),
+}
+
+/// Whether `pubkey` is still in `standing` now, read from the channel's
+/// member row at this moment. Back-to-back lists run their live effects
+/// concurrently, so the first list's eviction can run after the second list
+/// has re-added the key; evicting then would close the subscription the key
+/// opened after the second list. A failed read answers true: closing a
+/// subscription the client reopens is the safe error.
+async fn still_listed(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel_id: Uuid,
+    pubkey: &[u8],
+    standing: ListedStanding,
+) -> bool {
+    match state
+        .db
+        .get_member_role(
+            buzz_db::Scope::Channel(tenant.community(), channel_id),
+            pubkey,
+        )
+        .await
+    {
+        Ok(current) => match standing {
+            ListedStanding::Removed => current.is_none(),
+            ListedStanding::Role(role) => current.as_deref() == Some(role.as_str()),
+        },
+        Err(e) => {
+            warn!(channel = %channel_id, error_kind = %e.kind(), "member standing lookup failed");
+            true
+        }
+    }
+}
+
+/// Run the effects of an accepted authority list (NIP-MA) that the commit
+/// does not: the same notices and live effects as the individual changes it
+/// stands for, then the channel's re-signed kind:39000 and kind:39001.
+///
+/// An added or re-roled person gets what a kind:9000 gives (a kind:40099
+/// notice, except in a group, and a kind:44100); someone the list drops gets
+/// what a kind:9001 gives (the removal notice, a kind:44101, their live
+/// subscriptions closed, their workflows disabled). A person demoted to
+/// `writer` loses read authority, so their subscriptions close too. Caches
+/// are already invalidated. A renewal changes nothing and announces nothing.
+/// Failures are logged: the list is committed and a client re-reads on the
+/// kind:39001.
+pub(crate) async fn announce_authority_list(
+    tenant: &TenantContext,
+    state: &Arc<AppState>,
+    channel_id: Uuid,
+    authority: &[u8],
+    channel_type: &str,
+    changes: &buzz_db::membership_authority::AuthorityListChanges,
+) {
+    use buzz_db::channel::MemberRole;
+    use futures_util::stream::{self, StreamExt};
+
+    if changes.is_empty() {
+        return;
+    }
+    let group = super::groups::is_group(channel_type);
+    let actor_hex = hex::encode(authority);
+
+    let joined = changes
+        .added
+        .iter()
+        .map(|(pubkey, role)| (pubkey, *role))
+        .chain(
+            changes
+                .role_changed
+                .iter()
+                .map(|change| (&change.pubkey, change.to)),
+        );
+    stream::iter(joined)
+        .for_each_concurrent(AUTHORITY_NOTICE_CONCURRENCY, |(pubkey, role)| {
+            let actor_hex = actor_hex.as_str();
+            async move {
+                // A writer cannot read the channel; one who cannot write must
+                // not keep firing workflows, as after a removal.
+                // Only while the key is still at the role this list gave it: a
+                // later list may have changed it since.
+                if !role.can_write_channel()
+                    && still_listed(
+                        state,
+                        tenant,
+                        channel_id,
+                        pubkey,
+                        ListedStanding::Role(role),
+                    )
+                    .await
+                {
+                    if role == MemberRole::Writer {
+                        evict_live_channel_subscriptions(tenant, state, channel_id, pubkey).await;
+                    }
+                    disable_departed_member_workflows(tenant, state, channel_id, pubkey).await;
+                }
+                if let Err(e) = emit_member_notice(
+                    tenant,
+                    state,
+                    channel_id,
+                    group,
+                    serde_json::json!({
+                        "type": "member_joined",
+                        "actor": actor_hex,
+                        "target": hex::encode(pubkey),
+                    }),
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    warn!(channel = %channel_id, error = %e, "member_joined system message failed");
+                }
+                if let Err(e) = emit_typed_membership_notification(
+                    tenant,
+                    state,
+                    channel_id,
+                    channel_type,
+                    pubkey,
+                    authority,
+                    KIND_MEMBER_ADDED_NOTIFICATION,
+                    &[],
+                )
+                .await
+                {
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+                }
+            }
+        })
+        .await;
+
+    stream::iter(changes.removed.iter().map(|(pubkey, _)| pubkey))
+        .for_each_concurrent(AUTHORITY_NOTICE_CONCURRENCY, |pubkey| {
+            let actor_hex = actor_hex.as_str();
+            async move {
+                // Only while the key is still removed: a later list may have
+                // added it back since, and its new subscriptions stay open.
+                if still_listed(
+                    state,
+                    tenant,
+                    channel_id,
+                    pubkey,
+                    ListedStanding::Removed,
+                )
+                .await
+                {
+                    evict_live_channel_subscriptions(tenant, state, channel_id, pubkey).await;
+                    disable_departed_member_workflows(tenant, state, channel_id, pubkey).await;
+                }
+                if let Err(e) = emit_member_notice(
+                    tenant,
+                    state,
+                    channel_id,
+                    group,
+                    serde_json::json!({
+                        "type": "member_removed",
+                        "actor": actor_hex,
+                        "target": hex::encode(pubkey),
+                    }),
+                    chrono::Utc::now(),
+                )
+                .await
+                {
+                    warn!(channel = %channel_id, error = %e, "removal system message failed");
+                }
+                if let Err(e) = emit_typed_membership_notification(
+                    tenant,
+                    state,
+                    channel_id,
+                    channel_type,
+                    pubkey,
+                    authority,
+                    KIND_MEMBER_REMOVED_NOTIFICATION,
+                    &[],
+                )
+                .await
+                {
+                    warn!(channel = %channel_id, error = %e, "membership notification emission failed");
+                }
+            }
+        })
+        .await;
+
+    // The relay re-signs kind:39000 and kind:39001, whose admins follow the
+    // list. It signs no kind:39002 for this channel.
+    if let Err(e) = emit_group_discovery_events(tenant, state, channel_id).await {
+        warn!(channel = %channel_id, error = %e, "NIP-29 group discovery emission failed");
+    }
+}
+
 /// Persist an authorized kind:9002 event and the channel changes it names.
 ///
 /// One transaction stores the event, applies every change and stores the
