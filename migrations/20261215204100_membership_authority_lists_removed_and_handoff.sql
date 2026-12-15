@@ -16,6 +16,13 @@
 -- long: pruning leaves it. The row stops being a handoff when the outgoing key
 -- publishes again and its newer list replaces the handoff list.
 --
+-- `readers_known` says whether `removed` and `blocked` were recorded for the
+-- list. A row written before these columns existed (by a relay that stored
+-- only the key set) has the default, FALSE, and the reader then falls back to
+-- the rule that relay applied (the channel's membership rows) instead of
+-- treating the empty defaults as "nobody is blocked". New rows say TRUE. No
+-- backfill: the reader handles the old rows.
+--
 -- Constant defaults on a table nothing reads yet: a metadata-only change, no
 -- backfill, and older relays never write or read these columns.
 SET LOCAL lock_timeout = '5s';
@@ -24,4 +31,5 @@ SET LOCAL statement_timeout = '30s';
 ALTER TABLE membership_authority_lists
     ADD COLUMN IF NOT EXISTS removed BYTEA[] NOT NULL DEFAULT '{}',
     ADD COLUMN IF NOT EXISTS handoff BOOLEAN NOT NULL DEFAULT FALSE,
-    ADD COLUMN IF NOT EXISTS blocked BYTEA[] NOT NULL DEFAULT '{}';
+    ADD COLUMN IF NOT EXISTS blocked BYTEA[] NOT NULL DEFAULT '{}',
+    ADD COLUMN IF NOT EXISTS readers_known BOOLEAN NOT NULL DEFAULT FALSE;

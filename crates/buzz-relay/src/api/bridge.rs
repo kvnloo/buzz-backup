@@ -2602,7 +2602,7 @@ async fn query_member_events(
 
     // The lists this reader may read without the channel (NIP-MA), looked up
     // once when any filter reads kind:39002.
-    let member_list_channels = crate::handlers::req::resolve_member_list_channels(
+    let member_lists = crate::handlers::req::resolve_member_lists(
         state,
         tenant.community(),
         &pubkey_bytes,
@@ -2683,7 +2683,7 @@ async fn query_member_events(
             &group_metadata_channels,
             &accessible_channels,
         );
-        crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+        crate::handlers::req::grant_member_lists(&mut query, &member_lists);
         crate::handlers::req::grant_request_reads(&mut query, &request_reads, &accessible_channels);
 
         match extract_before_id(raw) {
@@ -3085,7 +3085,7 @@ async fn count_member_events(
 
     // The lists this reader may read without the channel (NIP-MA), looked up
     // once when any filter counts kind:39002.
-    let member_list_channels = crate::handlers::req::resolve_member_list_channels(
+    let member_lists = crate::handlers::req::resolve_member_lists(
         state,
         tenant.community(),
         &pubkey_bytes,
@@ -3187,7 +3187,7 @@ async fn count_member_events(
                 &group_metadata_channels,
                 &accessible_channels,
             );
-            crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+            crate::handlers::req::grant_member_lists(&mut query, &member_lists);
             crate::handlers::req::grant_request_reads(
                 &mut query,
                 &request_reads,
@@ -3271,7 +3271,7 @@ async fn count_member_events(
                 &group_metadata_channels,
                 &accessible_channels,
             );
-            crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+            crate::handlers::req::grant_member_lists(&mut query, &member_lists);
             crate::handlers::req::grant_request_reads(
                 &mut query,
                 &request_reads,

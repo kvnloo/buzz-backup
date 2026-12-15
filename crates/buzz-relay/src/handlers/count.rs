@@ -172,7 +172,7 @@ pub async fn handle_count(
 
     // The lists this reader may read without the channel (NIP-MA), looked up
     // once when any filter counts kind:39002.
-    let member_list_channels = match super::req::resolve_member_list_channels(
+    let member_lists = match super::req::resolve_member_lists(
         &state,
         conn.tenant.community(),
         &pubkey_bytes,
@@ -181,7 +181,7 @@ pub async fn handle_count(
     )
     .await
     {
-        Ok(channels) => super::req::within_token_scope(channels, token_channel_ids.as_deref()),
+        Ok(lists) => lists.within_token_scope(token_channel_ids.as_deref()),
         Err(e) => {
             warn!(sub_id = %sub_id, error_kind = %e.kind(), "Member list lookup failed");
             conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
@@ -358,7 +358,7 @@ pub async fn handle_count(
                 &group_metadata_channels,
                 &filter_scope,
             );
-            super::req::grant_member_lists(&mut query, &member_list_channels);
+            super::req::grant_member_lists(&mut query, &member_lists);
             super::req::grant_request_reads(&mut query, &request_reads, &filter_scope);
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
@@ -454,7 +454,7 @@ pub async fn handle_count(
                 &group_metadata_channels,
                 &filter_scope,
             );
-            super::req::grant_member_lists(&mut query, &member_list_channels);
+            super::req::grant_member_lists(&mut query, &member_lists);
             let channel_scope = super::system_channels::filter_channel_scope(
                 filter,
                 &accessible_channels,

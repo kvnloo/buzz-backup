@@ -19,7 +19,10 @@ use buzz_datastore_tracing::datastore_span;
 ///
 /// Each branch seeks an index: the authority by the partial index on the
 /// channels that name one, the creator by `idx_channels_created_by`. The
-/// creator's branch looks for a list the authority signed for the channel, by
+/// creator's branch is closed by any list the channel has accepted, from any
+/// signer (a row of `membership_authority_lists`, a primary-key seek), so a
+/// handoff to a key that has not published yet does not reopen it. It is also
+/// closed by a list the current authority signed that predates those rows, by
 /// the authority's `(pubkey, kind)` rows, live or taken down: a list taken
 /// down is still the first list.
 pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = "SELECT c.id FROM channels c \
@@ -30,6 +33,8 @@ pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = "SELECT c.id FROM channels 
      WHERE c.community_id = $1 AND c.created_by = $2 \
        AND c.membership_authority IS NOT NULL \
        AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
+       AND NOT EXISTS (SELECT 1 FROM membership_authority_lists k \
+                       WHERE k.community_id = c.community_id AND k.channel_id = c.id) \
        AND NOT EXISTS (SELECT 1 FROM events l \
                        WHERE l.community_id = c.community_id \
                          AND l.pubkey = c.membership_authority \
@@ -44,6 +49,9 @@ const GROUP_METADATA_READERS_SQL: &str = "SELECT k.key FROM unnest($3::bytea[]) 
                      AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
                      AND (c.membership_authority = k.key \
                           OR (c.created_by = k.key AND c.membership_authority IS NOT NULL \
+                              AND NOT EXISTS (SELECT 1 FROM membership_authority_lists h \
+                                              WHERE h.community_id = c.community_id \
+                                                AND h.channel_id = c.id) \
                               AND NOT EXISTS (SELECT 1 FROM events l \
                                               WHERE l.community_id = c.community_id \
                                                 AND l.pubkey = c.membership_authority \
@@ -51,11 +59,15 @@ const GROUP_METADATA_READERS_SQL: &str = "SELECT k.key FROM unnest($3::bytea[]) 
 
 /// Whether `$3` created channel `$2` of community `$1`, which names an
 /// authority that has signed no list for it: [`Db::creator_may_delete_authority_channel`].
-/// The same "no list yet" test as the metadata grant above, so a list taken
-/// down is still the first list.
+/// The same "no list yet" test as the metadata grant above: no list the
+/// channel accepted from any signer (an upgrade list is the creator's own, and
+/// a handoff's key may not have published), and none the authority signed, so
+/// a list taken down is still the first list.
 const CREATOR_MAY_DELETE_SQL: &str = "SELECT EXISTS (SELECT 1 FROM channels c \
      WHERE c.community_id = $1 AND c.id = $2 AND c.created_by = $3 \
        AND c.membership_authority IS NOT NULL AND c.deleted_at IS NULL \
+       AND NOT EXISTS (SELECT 1 FROM membership_authority_lists k \
+                       WHERE k.community_id = c.community_id AND k.channel_id = c.id) \
        AND NOT EXISTS (SELECT 1 FROM events l \
                        WHERE l.community_id = c.community_id \
                          AND l.pubkey = c.membership_authority \
