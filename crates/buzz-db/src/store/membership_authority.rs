@@ -173,9 +173,6 @@ pub enum AuthorityListWrite {
     /// The list is an upgrade or a handoff that its channel can't take (see
     /// [`ChangeRefusal`]). Nothing was written.
     Declined(ChangeRefusal),
-    /// The list hands the channel on and the policy does not apply handoffs
-    /// ([`AuthorityListPolicy::allow_handoff`]). Nothing was written.
-    Handoff,
 }
 
 /// What [`Db::apply_authority_list`] needs besides the list.
@@ -189,9 +186,6 @@ pub struct AuthorityListPolicy<'a> {
     /// without one an authority. The relay's setting for authority channels:
     /// a channel's own authority is never gated by it.
     pub allow_upgrade: bool,
-    /// Whether the authority's list that names the next key, or `none`, hands
-    /// the channel on. A handoff is never gated by a relay setting.
-    pub allow_handoff: bool,
 }
 
 /// The channel row an authority list is judged against, read under the
@@ -394,10 +388,6 @@ async fn apply_authority_list(
             tx.rollback().await?;
             return Ok(AuthorityListWrite::Declined(refusal));
         }
-    }
-    if matches!(change, AuthorityChange::HandedOff { .. }) && !policy.allow_handoff {
-        tx.rollback().await?;
-        return Ok(AuthorityListWrite::Handoff);
     }
 
     let changes = write_membership(
@@ -737,7 +727,6 @@ pub(crate) fn test_policy() -> AuthorityListPolicy<'static> {
     AuthorityListPolicy {
         relay_keys: KEYS.get_or_init(nostr::Keys::generate),
         allow_upgrade: true,
-        allow_handoff: true,
     }
 }
 

@@ -24,7 +24,7 @@ pub(super) fn with_flag(base: &Arc<AppState>, enabled: bool) -> Arc<AppState> {
 }
 
 /// Ingest an event that `keys` signs; `Err` carries the refusal.
-async fn try_publish(
+pub(super) async fn try_publish(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     keys: &Keys,
