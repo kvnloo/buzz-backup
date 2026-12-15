@@ -22,7 +22,7 @@ use super::membership_request_postgres_tests::{rows, signed};
 use crate::state::AppState;
 
 /// A channel that names a fresh authority, with `extra` create tags.
-async fn authority_channel(
+pub(super) async fn authority_channel(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     extra: &[&[&str]],
@@ -41,7 +41,7 @@ async fn authority_channel(
 }
 
 /// The authority publishes a list of `members` (key, role) dated `at`.
-async fn publish_list(
+pub(super) async fn publish_list(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     sealed: &Sealed,
@@ -72,7 +72,7 @@ async fn publish_list(
 
 /// Ingest a request of `kind` that `signer` signs; `Ok` is the relay's `OK`
 /// message.
-async fn send(
+pub(super) async fn send(
     state: &Arc<AppState>,
     tenant: &TenantContext,
     signer: &Keys,
@@ -83,11 +83,11 @@ async fn send(
     publish_message(state, tenant, signer, signed(signer, kind, channel, extra)).await
 }
 
-fn hex(keys: &Keys) -> String {
+pub(super) fn hex(keys: &Keys) -> String {
     keys.public_key().to_hex()
 }
 
-async fn events_in(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
+pub(super) async fn events_in(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i64 {
     sqlx::query_scalar("SELECT count(*) FROM events WHERE community_id = $1 AND channel_id = $2")
         .bind(tenant.community().as_uuid())
         .bind(channel)
@@ -96,7 +96,7 @@ async fn events_in(state: &AppState, tenant: &TenantContext, channel: Uuid) -> i
         .expect("count events")
 }
 
-fn pending(result: Result<String, String>) {
+pub(super) fn pending(result: Result<String, String>) {
     let message = result.expect("accepted");
     assert!(message.starts_with("pending:"), "{message:?}");
 }

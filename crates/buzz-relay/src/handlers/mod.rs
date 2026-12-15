@@ -70,6 +70,8 @@ mod membership_authority_list_postgres_tests;
 #[cfg(test)]
 mod membership_authority_postgres_tests;
 #[cfg(test)]
+mod membership_decision_postgres_tests;
+#[cfg(test)]
 mod membership_notice_postgres_tests;
 pub(crate) mod membership_request;
 #[cfg(test)]
