@@ -1409,18 +1409,6 @@ async fn handle_channel_window_filter(
     Ok(())
 }
 
-/// Whether `se` is a kind:39000 the query's SQL admitted from a channel
-/// outside its scope (`metadata_admitted` is the query's
-/// [`buzz_db::EventQuery::admits_group_metadata`]): the metadata of a private
-/// authority channel its authority or creator may read (NIP-MA). The SQL
-/// already decided who may read it, so this needs no database access; every
-/// other kind keeps the channel post-filter. Mirrors the check in
-/// `handlers/req.rs`.
-fn group_metadata_admitted(se: &buzz_core::StoredEvent, metadata_admitted: bool) -> bool {
-    metadata_admitted
-        && u32::from(se.event.kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_METADATA
-}
-
 fn event_in_accessible_channel(se: &buzz_core::StoredEvent, accessible: &[uuid::Uuid]) -> bool {
     match se.channel_id {
         Some(ch_id) => accessible.contains(&ch_id),
@@ -1428,13 +1416,15 @@ fn event_in_accessible_channel(se: &buzz_core::StoredEvent, accessible: &[uuid::
     }
 }
 
-/// Whether `se` is a kind:39002 member list the query's SQL admitted from a
-/// channel outside its scope (`lists_admitted` is the query's
-/// [`buzz_db::EventQuery::admits_member_lists`]). The SQL already decided who
-/// may read the list, so this needs no database access; every other kind keeps
+/// Whether `se` is a row the query's SQL admitted from a channel outside its
+/// scope (`admitted` is the query's [`buzz_db::EventQuery::outside_scope`]): a
+/// private authority channel's kind:39000, an authority-signed member list, or a
+/// membership request or decision, that the reader may read without reading the
+/// channel. The SQL already decided who
+/// may read the row, so this needs no database access; every other row keeps
 /// the channel post-filter. Mirrors the check in `handlers/req.rs`.
-fn member_list_admitted(se: &buzz_core::StoredEvent, lists_admitted: bool) -> bool {
-    lists_admitted && u32::from(se.event.kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_MEMBERS
+fn outside_scope_admits(se: &buzz_core::StoredEvent, admitted: buzz_db::OutsideScope) -> bool {
+    admitted.admits(u32::from(se.event.kind.as_u16()))
 }
 
 /// The fixed code logged for a rejected `/events` write: the NIP-01 prefix
@@ -2621,6 +2611,17 @@ async fn query_member_events(
     )
     .await
     .map_err(|e| db_read_error("member list lookup error", &e))?;
+    // The requests and decisions it may read without the channel, looked up
+    // once when any filter reads them.
+    let request_reads = crate::handlers::req::resolve_request_reads(
+        state,
+        tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        caller.authority_only,
+    )
+    .await
+    .map_err(|e| db_read_error("request read lookup error", &e))?;
     let mut catchall_queries: Vec<(usize, buzz_db::EventQuery, ReadRoute)> = Vec::new();
     for (idx, (raw, filter)) in raw_filters.iter().zip(filters.iter()).enumerate() {
         if handled.contains(&idx) {
@@ -2638,6 +2639,8 @@ async fn query_member_events(
             if !accessible_channels.contains(&ch_id)
                 && !(crate::handlers::req::filter_reads_group_metadata(filter)
                     && group_metadata_channels.contains(&ch_id))
+                && !(crate::handlers::req::filter_reads_requests(filter)
+                    && crate::handlers::req::reads_channel(&request_reads, ch_id))
             {
                 continue;
             }
@@ -2681,6 +2684,7 @@ async fn query_member_events(
             &accessible_channels,
         );
         crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+        crate::handlers::req::grant_request_reads(&mut query, &request_reads, &accessible_channels);
 
         match extract_before_id(raw) {
             BeforeId::Malformed => {
@@ -2722,18 +2726,13 @@ async fn query_member_events(
     use futures_util::stream::{self, StreamExt};
     let db = state.db.clone();
     let lookups = &state.shared_lookups;
-    // Whether each query's SQL admits kind:39000 rows from channels outside its
-    // scope for this reader. Taken before the queries move into the stream.
-    let admits_group_metadata: std::collections::HashMap<usize, bool> = catchall_queries
+    // What each query's SQL admits from channels outside its scope for this
+    // reader (kind:39000 metadata, an authority-signed member list, requests
+    // and decisions). Taken before the queries move into the stream, like
+    // `req.rs`.
+    let outside_scope: std::collections::HashMap<usize, buzz_db::OutsideScope> = catchall_queries
         .iter()
-        .map(|(idx, query, _)| (*idx, query.admits_group_metadata()))
-        .collect();
-    // Whether each query's SQL admits kind:39002 rows from channels outside its
-    // scope for this reader (an authority-signed member list the reader may
-    // read). Taken before the queries move into the stream, like `req.rs`.
-    let admits_member_lists: std::collections::HashMap<usize, bool> = catchall_queries
-        .iter()
-        .map(|(idx, query, _)| (*idx, query.admits_member_lists()))
+        .map(|(idx, query, _)| (*idx, query.outside_scope()))
         .collect();
     let mut catchall_results = stream::iter(catchall_queries.into_iter().map(
         |(idx, query, read_route)| {
@@ -2783,12 +2782,10 @@ async fn query_member_events(
         );
         match filter_events {
             Ok(stored_events) => {
-                let metadata_admitted = admits_group_metadata.get(&idx).copied().unwrap_or(false);
-                let lists_admitted = admits_member_lists.get(&idx).copied().unwrap_or(false);
+                let admitted = outside_scope.get(&idx).copied();
                 for se in stored_events.iter() {
                     if !event_in_accessible_channel(se, &accessible_channels)
-                        && !group_metadata_admitted(se, metadata_admitted)
-                        && !member_list_admitted(se, lists_admitted)
+                        && !admitted.is_some_and(|admitted| outside_scope_admits(se, admitted))
                     {
                         continue;
                     }
@@ -3097,6 +3094,15 @@ async fn count_member_events(
     )
     .await
     .map_err(|e| db_read_error("member list lookup error", &e))?;
+    let request_reads = crate::handlers::req::resolve_request_reads(
+        state,
+        tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+        caller.authority_only,
+    )
+    .await
+    .map_err(|e| db_read_error("request read lookup error", &e))?;
     let mut total: u64 = 0;
     for (raw, filter) in raw.iter().zip(&filters) {
         if let Some(channel) =
@@ -3146,9 +3152,12 @@ async fn count_member_events(
             .unwrap_or_default();
             let accessible: std::collections::HashSet<_> = accessible_channels.iter().collect();
             let reads_metadata = crate::handlers::req::filter_reads_group_metadata(filter);
+            let reads_requests = crate::handlers::req::filter_reads_requests(filter);
             if !requested.iter().any(|channel_id| {
                 accessible.contains(channel_id)
                     || (reads_metadata && group_metadata_channels.contains(channel_id))
+                    || (reads_requests
+                        && crate::handlers::req::reads_channel(&request_reads, *channel_id))
             }) {
                 continue;
             }
@@ -3179,6 +3188,11 @@ async fn count_member_events(
                 &accessible_channels,
             );
             crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+            crate::handlers::req::grant_request_reads(
+                &mut query,
+                &request_reads,
+                &accessible_channels,
+            );
             if crate::handlers::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering
                 && !needs_shared_gate_filtering
@@ -3258,6 +3272,11 @@ async fn count_member_events(
                 &accessible_channels,
             );
             crate::handlers::req::grant_member_lists(&mut query, &member_list_channels);
+            crate::handlers::req::grant_request_reads(
+                &mut query,
+                &request_reads,
+                &accessible_channels,
+            );
 
             if crate::handlers::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

@@ -522,6 +522,34 @@ async fn check_channel_fanout_access(
                 unverified.push(found);
             }
         }
+    } else if !outsiders.is_empty()
+        && buzz_db::is_request_read_kind(event_kind_u32(&stored_event.event))
+    {
+        // A request or decision of a channel with a membership authority is
+        // also read by the people it concerns, whom the membership check
+        // leaves out.
+        let candidates: Vec<Vec<u8>> = outsiders.iter().map(|(_, key)| key.clone()).collect();
+        match state
+            .db
+            .request_event_readers(
+                buzz_db::Scope::Channel(community_id, channel_id),
+                &stored_event.event,
+                &candidates,
+            )
+            .await
+        {
+            Ok(readers) => {
+                for (found, pubkey) in outsiders {
+                    if readers.contains(&pubkey) {
+                        allowed.push(found);
+                    }
+                }
+            }
+            Err(e) => {
+                warn!(%channel_id, error_kind = %e.kind(), "request fan-out: reader lookup failed");
+                unverified.extend(outsiders.into_iter().map(|(found, _)| found));
+            }
+        }
     }
     FanoutAccess {
         allowed,
