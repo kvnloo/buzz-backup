@@ -1576,6 +1576,8 @@ mod postgres_tests {
             "artifact_heads",
             "artifact_revisions",
             "channel_members",
+            "membership_authority_lists",
+            "membership_authority_requests",
             "communities",
             "entity_deletion_stage_history",
             "user_deletion_fences",
@@ -2693,7 +2695,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,membership_authority_lists,membership_authority_requests,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the pre-retirement fences: {drift}"
         );
@@ -2755,7 +2757,7 @@ mod postgres_tests {
             .to_string();
         assert!(
             drift.contains(
-                "(missing=agent_grant_admissions,channel_heads,git_grants,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
+                "(missing=agent_grant_admissions,channel_heads,git_grants,membership_authority_lists,membership_authority_requests,outbox,scheduled_sends,search_backfill,search_outbox,thread_heads,user_mentions, unknown=delivery_log,subscriptions)"
             ),
             "deletion must accept the catalog before the drop: {drift}"
         );

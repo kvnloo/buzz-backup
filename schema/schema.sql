@@ -188,3 +188,6 @@ CREATE EXTENSION IF NOT EXISTS pgcrypto;
 
 \i tables/public/channel_heads.sql
 \i tables/public/thread_heads.sql
+
+\i tables/public/membership_authority_lists.sql
+\i tables/public/membership_authority_requests.sql
