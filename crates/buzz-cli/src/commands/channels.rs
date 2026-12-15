@@ -70,6 +70,11 @@ impl ChannelSummary {
                     seen_type = true;
                     summary.channel_type = val.map(str::to_string);
                 }
+                // A relay with mentionable groups marks each one
+                // `["t", "mentionable"]` beside its `["mentionable"]` flag;
+                // on a group that is a setting, not a label.
+                "t" if val == Some("mentionable")
+                    && summary.channel_type.as_deref() == Some("group") => {}
                 "t" => summary.labels.extend(val.map(str::to_string)),
                 // NIP-29 marks private channels; Buzz adds `public` for open ones.
                 // The presence of either tag is the source of truth; tag value is unused.
@@ -2505,6 +2510,18 @@ mod tests {
         ];
         tags.extend(fixture["identity_tags"].as_array().expect("tags").clone());
         json!({ "tags": tags, "created_at": 42 })
+    }
+
+    /// The relay's `mentionable` marker on a group is not a label; the same
+    /// word on another channel type is. Mutation: drop the skip, or its
+    /// group check → RED.
+    #[test]
+    fn from_event_skips_the_mentionable_marker_on_groups_only() {
+        let event = |kind: &str| json!({"tags": [["d", "x"], ["t", kind], ["t", "mentionable"], ["t", "design"]]});
+        let group = serde_json::to_value(ChannelSummary::from_event(&event("group"))).unwrap();
+        assert_eq!(group["labels"], json!(["design"]));
+        let stream = serde_json::to_value(ChannelSummary::from_event(&event("stream"))).unwrap();
+        assert_eq!(stream["labels"], json!(["mentionable", "design"]));
     }
 
     #[test]
