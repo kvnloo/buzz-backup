@@ -10,8 +10,12 @@ use uuid::Uuid;
 
 use super::discovery_repair::{
     lookback, lookback_hours_from_env, reconcile_missing_channel_discovery_paged,
+    reconcile_untagged_channel_metadata_paged,
 };
-use super::group_state_postgres_tests::{community, create_channel, http_auth, state};
+use super::group_state_postgres_tests::{
+    community, create_channel, group_state_tags, http_auth, req_event_ids, state,
+};
+use super::membership_authority_postgres_tests::with_flag;
 use crate::handlers::ingest::ingest_event;
 use crate::state::AppState;
 
@@ -330,4 +334,219 @@ async fn a_wide_sweep_republishes_discovery_another_key_signed() {
             .await
             .unwrap_or_else(|error| panic!("{hours}-hour sweep: {error}"));
     }
+}
+
+/// Strip `channel`'s kind:39000 of its `community` tag, as one signed before
+/// the relay added the tag is.
+async fn strip_community_tag(state: &AppState, tenant: &TenantContext, channel: Uuid) {
+    sqlx::query(
+        "UPDATE events SET tags = COALESCE((SELECT jsonb_agg(tag) FROM jsonb_array_elements(tags) tag
+                                            WHERE tag->>0 <> 'community'), '[]'::jsonb)
+         WHERE community_id = $1 AND channel_id = $2 AND kind = 39000",
+    )
+    .bind(tenant.community().as_uuid())
+    .bind(channel)
+    .execute(state.db.pool())
+    .await
+    .expect("strip community tag");
+}
+
+/// `channel`'s `community` tags on its live kind:39000, and that event's id.
+async fn community_tags(
+    state: &AppState,
+    tenant: &TenantContext,
+    channel: Uuid,
+) -> (Vec<String>, Vec<u8>) {
+    let tags = group_state_tags(state, tenant, channel, 39000).await;
+    let id = live_discovery(state, tenant, channel).await[&39000]
+        .0
+        .clone();
+    let values = tags
+        .iter()
+        .filter(|tag| tag[0] == "community")
+        .map(|tag| tag[1].clone())
+        .collect();
+    (values, id)
+}
+
+/// A kind:39000 signed before the relay added the `community` tag is
+/// republished with it by the startup sweep, whatever the channel's age,
+/// in every community, across pages, and for a channel with a membership
+/// authority too (which still gets no relay roster). A channel that already
+/// has the tag is left alone, a deleted channel is not touched, and a second
+/// pass finds nothing. The owner then reads the tag over a REQ.
+/// Only the kind:39000 is re-signed: the channel's admins and roster events
+/// keep their ids.
+/// Mutations: drop the tag test from the sweep's list → the list names the
+/// tagged and deleted channels too → RED; make the lock-time check always
+/// proceed → the tagged channel is re-signed → RED; re-sign every discovery
+/// kind (`emit_group_discovery_events`) → the admins event changes → RED;
+/// ignore the cursor's channel, or stop after the first page → the list
+/// repeats a row or a later channel stays untagged → RED.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_startup_sweep_adds_the_community_tag_to_old_channel_metadata() {
+    let state = with_flag(&state().await, true);
+    let tenant = community(&state, "community-tag-sweep").await;
+    let other = community(&state, "community-tag-sweep-other").await;
+    let owner = Keys::generate();
+    let authority = Keys::generate().public_key().to_hex();
+
+    let old = create_channel(&state, &tenant, &owner, &[]).await;
+    backdate(&state, &tenant, old, 60 * 24 * 400).await;
+    let recent = create_channel(&state, &tenant, &owner, &[]).await;
+    let sealed = create_channel(
+        &state,
+        &tenant,
+        &owner,
+        &[
+            &["visibility", "private"],
+            &["membership_authority", &authority],
+        ],
+    )
+    .await;
+    let elsewhere = create_channel(&state, &other, &owner, &[]).await;
+    let healthy = create_channel(&state, &tenant, &owner, &[]).await;
+    let deleted = create_channel(&state, &tenant, &owner, &[]).await;
+    for (tenant, channel) in [
+        (&tenant, old),
+        (&tenant, recent),
+        (&tenant, sealed),
+        (&other, elsewhere),
+        (&tenant, deleted),
+    ] {
+        strip_community_tag(&state, tenant, channel).await;
+    }
+    sqlx::query("UPDATE channels SET deleted_at = now() WHERE community_id = $1 AND id = $2")
+        .bind(tenant.community().as_uuid())
+        .bind(deleted)
+        .execute(state.db.pool())
+        .await
+        .expect("delete a channel");
+    let healthy_before = community_tags(&state, &tenant, healthy).await;
+    // Every other discovery event of the stale channels, which the pass must
+    // leave as it is.
+    let mut others_before = Vec::new();
+    for (tenant, channel) in [
+        (&tenant, old),
+        (&tenant, recent),
+        (&tenant, sealed),
+        (&other, elsewhere),
+    ] {
+        let mut live = live_discovery(&state, tenant, channel).await;
+        live.remove(&39000);
+        others_before.push(live);
+    }
+    let deleted_before = community_tags(&state, &tenant, deleted).await;
+    for (tenant, channel) in [
+        (&tenant, old),
+        (&tenant, recent),
+        (&tenant, sealed),
+        (&other, elsewhere),
+    ] {
+        assert!(community_tags(&state, tenant, channel).await.0.is_empty());
+    }
+
+    // The list names exactly the stale channels of these communities, once
+    // each, a row at a time: not a tagged channel, not a deleted one.
+    let relay = state.relay_keypair.public_key().to_bytes();
+    let mut listed = Vec::new();
+    let mut cursor = None;
+    loop {
+        let page = state
+            .db
+            .list_channels_with_untagged_metadata(buzz_db::Scope::Fleet, &relay, cursor, 1)
+            .await
+            .expect("list");
+        assert!(listed.len() < 10_000, "the cursor does not advance");
+        let Some(last) = page.last() else { break };
+        cursor = Some((last.community_id, last.channel_id));
+        listed.extend(page.into_iter().map(|row| row.channel_id));
+    }
+    let mut ours: Vec<Uuid> = listed
+        .iter()
+        .copied()
+        .filter(|channel| [old, recent, sealed, elsewhere, healthy, deleted].contains(channel))
+        .collect();
+    ours.sort();
+    let mut expected = vec![old, recent, sealed, elsewhere];
+    expected.sort();
+    assert_eq!(ours, expected);
+
+    let summary = reconcile_untagged_channel_metadata_paged(&state, 1)
+        .await
+        .expect("sweep");
+    assert!(summary.repaired >= 4 && summary.failed == 0, "{summary:?}");
+
+    for (tenant, channel) in [
+        (&tenant, old),
+        (&tenant, recent),
+        (&tenant, sealed),
+        (&other, elsewhere),
+    ] {
+        let (values, id) = community_tags(&state, tenant, channel).await;
+        assert_eq!(
+            values,
+            vec![tenant.community().as_uuid().to_string()],
+            "{channel}"
+        );
+        // The owner reads that event.
+        let read = req_event_ids(
+            &state,
+            tenant,
+            &owner,
+            serde_json::json!({"kinds": [39000], "#d": [channel.to_string()]}),
+        )
+        .await;
+        assert_eq!(read, vec![hex::encode(id)], "{channel}");
+    }
+    // Only the kind:39000 was re-signed: the admins and the relay's roster
+    // (an authority channel has none) are the same events as before.
+    for ((tenant, channel), before) in [
+        (&tenant, old),
+        (&tenant, recent),
+        (&tenant, sealed),
+        (&other, elsewhere),
+    ]
+    .into_iter()
+    .zip(others_before)
+    {
+        let mut live = live_discovery(&state, tenant, channel).await;
+        assert!(live.remove(&39000).is_some());
+        assert_eq!(live, before, "{channel}");
+    }
+    // The check is made behind the lock, so a channel that has the tag is not
+    // re-signed even when a caller asks.
+    assert!(
+        !super::side_effects::republish_untagged_group_metadata(&tenant, &state, healthy)
+            .await
+            .expect("republish a tagged channel")
+    );
+    assert_eq!(
+        community_tags(&state, &tenant, healthy).await,
+        healthy_before
+    );
+    assert_eq!(
+        community_tags(&state, &tenant, deleted).await,
+        deleted_before
+    );
+    assert!(
+        !live_discovery(&state, &tenant, sealed)
+            .await
+            .contains_key(&39002),
+        "an authority channel still gets no relay roster"
+    );
+    assert_eq!(
+        group_state_tags(&state, &tenant, sealed, 39000)
+            .await
+            .iter()
+            .filter(|tag| tag[0] == "membership_authority")
+            .count(),
+        1
+    );
+
+    let again = reconcile_untagged_channel_metadata_paged(&state, 1)
+        .await
+        .expect("second sweep");
+    assert_eq!(again.repaired, 0, "{again:?}");
 }
