@@ -755,6 +755,7 @@ pub async fn cmd_create_channel(
     ttl: Option<i64>,
     unlisted: bool,
     admin_adds: bool,
+    membership_authority: Option<&str>,
 ) -> Result<(), CliError> {
     match channel_type {
         "stream" | "forum" => {}
@@ -774,11 +775,29 @@ pub async fn cmd_create_channel(
     }
 
     let ttl = ttl.map(validate_ttl_seconds).transpose()?;
+    let membership_authority = membership_authority
+        .map(|key| {
+            validate_hex64(key).map_err(|_| {
+                CliError::Usage(format!(
+                    "--membership-authority must be a 64-character hex pubkey (got: {key})"
+                ))
+            })?;
+            Ok::<_, CliError>(key.to_ascii_lowercase())
+        })
+        .transpose()?;
+    if membership_authority.is_some() && admin_adds {
+        return Err(CliError::Usage(
+            "--admin-adds does not apply to a channel with a membership authority: every add is a request it decides".into(),
+        ));
+    }
     if unlisted {
         require_unlisted_support(client).await?;
     }
     if admin_adds {
         require_admin_adds_support(client).await?;
+    }
+    if membership_authority.is_some() {
+        super::membership_authority::require_support(client).await?;
     }
 
     let channel_uuid = Uuid::new_v4();
@@ -793,20 +812,44 @@ pub async fn cmd_create_channel(
         "forum" => buzz_sdk::ChannelKind::Forum,
         _ => unreachable!(),
     };
-    let builder = buzz_sdk::build_create_channel(
-        channel_uuid,
-        name,
-        Some(vis),
-        Some(ct),
-        description,
-        ttl,
-        unlisted,
-        admin_adds,
-    )
-    .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?;
+    let builder = match membership_authority.as_deref() {
+        Some(authority) => buzz_sdk::build_create_authority_channel(
+            channel_uuid,
+            name,
+            Some(vis),
+            ct,
+            description,
+            ttl,
+            unlisted,
+            authority,
+        )
+        .map_err(crate::validate::sdk_err)?,
+        None => buzz_sdk::build_create_channel(
+            channel_uuid,
+            name,
+            Some(vis),
+            Some(ct),
+            description,
+            ttl,
+            unlisted,
+            admin_adds,
+        )
+        .map_err(|e| CliError::Other(format!("build_create_channel failed: {e}")))?,
+    };
 
     let event = client.sign_event(builder).await?;
     let resp = client.submit_event(event).await?;
+    if let Some(authority) = membership_authority.as_deref() {
+        let accepted = serde_json::from_str::<serde_json::Value>(&resp)
+            .ok()
+            .and_then(|v| v.get("accepted").and_then(serde_json::Value::as_bool))
+            == Some(true);
+        if accepted {
+            // A relay that ignored the tag made an ordinary channel: that is
+            // a failure, not a channel the caller should rely on.
+            super::membership_authority::confirm_created(client, channel_uuid, authority).await?;
+        }
+    }
     print_create_response(&resp, "channel_id", &channel_uuid.to_string());
     Ok(())
 }
@@ -2325,6 +2368,7 @@ pub async fn dispatch(
             admin_adds,
             template,
             templates_file,
+            membership_authority,
         } => {
             if let Some(template_name) = template {
                 cmd_create_channel_from_template(
@@ -2356,6 +2400,7 @@ pub async fn dispatch(
                     ttl,
                     unlisted,
                     admin_adds,
+                    membership_authority.as_deref(),
                 )
                 .await
             }
@@ -5421,9 +5466,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-gif"]"#).await;
         let client = client(&url);
 
-        let err = cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
-            .await
-            .unwrap_err();
+        let err = cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, true, false, None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("buzz-unlisted-channels"), "{err}");
 
         let err = cmd_update_channel(
@@ -5451,9 +5498,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"["buzz-unlisted-channels"]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, true, false)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, true, false, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &client,
             CHANNEL,
@@ -5495,9 +5544,11 @@ mod unlisted_support_tests {
             )
         };
 
-        let err = cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
-            .await
-            .unwrap_err();
+        let err = cmd_create_channel(
+            &buzz, "group", "stream", "open", None, None, false, true, None,
+        )
+        .await
+        .unwrap_err();
         assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
         let err = update(Some(true)).await.unwrap_err();
         assert!(err.to_string().contains("buzz-admin-adds"), "{err}");
@@ -5507,9 +5558,11 @@ mod unlisted_support_tests {
 
         let (url, submitted) = relay(r#"["buzz-admin-adds"]"#).await;
         let buzz = client(&url);
-        cmd_create_channel(&buzz, "group", "stream", "open", None, None, false, true)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &buzz, "group", "stream", "open", None, None, false, true, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &buzz,
             CHANNEL,
@@ -5536,9 +5589,11 @@ mod unlisted_support_tests {
         let (url, submitted) = relay(r#"[]"#).await;
         let client = client(&url);
 
-        cmd_create_channel(&client, "solo", "stream", "open", None, None, false, false)
-            .await
-            .unwrap();
+        cmd_create_channel(
+            &client, "solo", "stream", "open", None, None, false, false, None,
+        )
+        .await
+        .unwrap();
         cmd_update_channel(
             &client,
             CHANNEL,
