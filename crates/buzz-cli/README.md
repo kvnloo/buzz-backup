@@ -93,6 +93,16 @@ buzz channels create --name "my-channel" --type stream --visibility open
 buzz channels join --channel <uuid>
 buzz channels topic --channel <uuid> --topic "New topic"
 
+# Membership authority (NIP-MA; the relay must run with BUZZ_MEMBERSHIP_AUTHORITY_ENABLED)
+buzz channels create --name ops --type stream --visibility private --membership-authority <hex>
+buzz members publish --channel <uuid> --owner <hex> --member <hex> --valid-until 7d   # as the authority
+buzz members publish --channel <uuid> --from-current --remove <hex> --valid-until 7d
+buzz members publish --channel <uuid> --from-current --valid-until 7d --hand-off <hex|none>
+buzz members publish --channel <uuid> --from-current --valid-until 7d --upgrade <hex>  # an owner gives an ordinary channel one
+buzz requests list --channel <uuid>
+buzz requests decide --request <event-id> --approve-all   # after a list that carries the change
+buzz requests decide --request <event-id> --approve <hex> --decline <hex> --reason "why"
+
 # Reactions
 buzz reactions add --event <event-id> --emoji "👍"
 buzz reactions get --event <event-id>
@@ -259,6 +269,9 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `members` | List channel members |
 | | `add-member` | Add a member |
 | | `remove-member` | Remove a member |
+| `members` | `publish` | Sign and publish a channel's whole member list as its membership authority (NIP-MA); `--hand-off <key\|none>` hands it on, `--upgrade <key>` gives an ordinary channel one |
+| `requests` | `list` | List a channel's pending membership requests (kinds 9000, 9001, 9021, 9022) |
+| | `decide` | Approve or decline a pending request as the channel's membership authority (kind 9023) |
 | `canvas` | `get` | Get channel canvas |
 | | `set` | Set channel canvas |
 | `sidebar` | `sections list` | List your sections and their channels |
@@ -322,6 +335,42 @@ The table below mirrors that tree for readers who are not at a terminal.
 | | `set` | Write a memory value (use `-` for stdin) |
 | | `patch` | Apply unified diff to memory value |
 | | `rm` | Publish a tombstone to delete memory |
+
+In a channel with a membership authority, one key signs the member list
+(`docs/nips/NIP-MA.md`). `channels create --membership-authority <key>` checks
+the relay's NIP-11 for `buzz-membership-authority` first, and after the create
+checks that the channel's kind:39000 names the key; a relay that created an
+ordinary channel, or a kind:39000 the creator can't read, fails the command.
+The channel starts with no members, its creator included, until the authority
+publishes a list.
+
+`members publish` always sends the whole list. It reads the channel type,
+creator and community from the channel's kind:39000, which the authority can
+always read, else from the channel's newest list (the creator of a private
+channel reads its kind:39000 only until the authority's first list). An
+upgrade copies the community from the ordinary channel's kind:39000, or from
+the relay's NIP-11 when an older relay leaves the tag off. `--type`,
+`--creator` and `--community` override them. It dates the list one second
+after the channel's newest list when that is later than now. When the signer
+created the channel, the list also names the signer as the authority, which
+the spec requires of a creator-authority. `--valid-until` (a unix time or a
+duration such as `7d`) is how long a reader outside the relay may rely on the
+list: republish before it runs out.
+
+In these channels `channels join`, `channels add-member`, `channels
+remove-member` and `channels leave` are stored as requests: the relay answers
+`accepted: true` with a message that starts with `pending:`. `requests list`
+shows the pending ones. The authority of a private channel that isn't on its
+list reads exactly the relay's pending set (`pending_confirmed: true`).
+Anyone who reads the channel itself gets a best effort
+(`pending_confirmed: false`): requests newer than the channel's most recent
+upgrade list that no decision names, because events the relay applied before
+an upgrade stay in the channel. A request whose decision an operator took down
+lists as pending again. `requests decide` gives every person a request names a
+verdict, and an approval cites the authority's newest list for the channel
+(or `--list`), so publish the list that carries the change first. Both
+commands refuse a channel that names no authority, and `decide` refuses
+anyone but the authority.
 
 `raw query` takes one filter object or an array of filters (`-` reads stdin) and
 prints the relay's JSON response as-is: usually the matching events, signatures
