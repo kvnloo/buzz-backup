@@ -32,6 +32,7 @@ CREATE TABLE channels (
     participant_hash BYTEA,
     ttl_seconds     INT,
     ttl_deadline    TIMESTAMPTZ,
+    pinned_at       TIMESTAMPTZ,
     -- Labels, published as ["t", <label>] after the channel type tag on the
     -- relay-signed group-state events. The relay validates their shape.
     labels          TEXT[] NOT NULL DEFAULT '{}'
@@ -97,3 +98,5 @@ CREATE UNIQUE INDEX idx_channels_group_name ON channels (community_id, lower(nam
 CREATE INDEX idx_channels_auto_join ON channels (community_id)
     WHERE auto_join AND NOT admin_adds AND channel_type = 'stream'
       AND visibility = 'open' AND archived_at IS NULL AND deleted_at IS NULL;
+
+CREATE INDEX channels_pinned_at_idx ON channels (community_id, pinned_at);
