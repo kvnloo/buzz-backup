@@ -5462,7 +5462,7 @@ pub(crate) mod owner_provenance_contract {
 
 #[cfg(test)]
 pub(crate) mod postgres_tests {
-    mod dual_control;
+    mod dual_control_postgres_tests;
 
     use super::*;
     use crate::test_support::ScratchDb;
