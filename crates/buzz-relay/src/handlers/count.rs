@@ -130,6 +130,25 @@ pub async fn handle_count(
         }
     };
 
+    // The metadata this reader may read without the channel (NIP-MA), looked
+    // up once when any filter counts kind:39000.
+    let group_metadata_channels = match super::req::resolve_group_metadata_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+    )
+    .await
+    {
+        Ok(channels) => channels,
+        Err(e) => {
+            warn!(sub_id = %sub_id, error_kind = %e.kind(), "Group metadata lookup failed");
+            conn.send(RelayMessage::closed(&sub_id, DATABASE_ERROR_CLOSED));
+            access.error("database_error");
+            return;
+        }
+    };
+
     // B2: acquire effect permit immediately before the first DB count query.
     // The permit is held through all count queries and the COUNT response.
     // Off-mode: proceed unconditionally.
@@ -318,6 +337,7 @@ pub async fn handle_count(
             super::system_channels::narrow_system_discovery(&mut query, filter, &named_only);
             // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
             query.reader = Some(pubkey_bytes.clone());
+            super::req::grant_group_metadata(&mut query, &group_metadata_channels);
 
             if super::req::filter_fully_pushable(filter)
                 && !needs_result_gated_filtering

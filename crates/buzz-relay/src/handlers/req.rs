@@ -566,6 +566,37 @@ pub async fn handle_admitted_req(
     // addressed holder records it, so a link-loss sweep retires only holders
     // promised delivery on an older epoch.
     let link_at_claim = *state.pubsub.link_state().borrow();
+    // The metadata this reader may read without the channel (NIP-MA), looked
+    // up once when any filter reads kind:39000: history reads it, and live
+    // routing follows it.
+    let group_metadata_channels = match resolve_group_metadata_channels(
+        &state,
+        conn.tenant.community(),
+        &pubkey_bytes,
+        filters.iter(),
+    )
+    .await
+    {
+        Ok(channels) => channels,
+        Err(e) => {
+            warn!(
+                conn_id = %conn_id,
+                sub_id = %sub_id,
+                error_kind = %e.kind(),
+                "Group metadata lookup failed"
+            );
+            super::close::close_if_owner(
+                &sub_id,
+                owner,
+                Some(history_read_closed_reason(&e, addressed)),
+                &conn,
+                &state,
+            )
+            .await;
+            access.error("database_error");
+            return;
+        }
+    };
     let live_filters = filters
         .iter()
         .map(|filter| {
@@ -582,6 +613,7 @@ pub async fn handle_admitted_req(
                     &accessible_channels,
                     &named_only,
                     live_names,
+                    &group_metadata_channels,
                 )
             };
             (filter.clone(), scope)
@@ -676,8 +708,14 @@ pub async fn handle_admitted_req(
                 super::system_channels::narrow_system_discovery(&mut params, filter, &named_only);
                 // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
                 params.reader = Some(pubkey_bytes.clone());
+                grant_group_metadata(&mut params, &group_metadata_channels);
                 (idx, per_filter_channel, params)
             })
+            .collect();
+
+        let admits_group_metadata: Vec<bool> = filter_queries
+            .iter()
+            .map(|(_, _, params)| params.admits_group_metadata())
             .collect();
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
@@ -797,7 +835,12 @@ pub async fn handle_admitted_req(
                 }
 
                 if let Some(ch_id) = stored.channel_id {
-                    if !filter_scope.contains(&ch_id) {
+                    // A kind:39000 the reader may read without reading the
+                    // channel (NIP-MA) was admitted by the query itself.
+                    let metadata_admitted = admits_group_metadata[idx]
+                        && stored.event.kind.as_u16() as u32
+                            == buzz_core::kind::KIND_NIP29_GROUP_METADATA;
+                    if !filter_scope.contains(&ch_id) && !metadata_admitted {
                         continue;
                     }
                 }
@@ -1495,6 +1538,45 @@ fn extract_channel_id_from_filter(filter: &Filter) -> Option<uuid::Uuid> {
 
 /// [`buzz_db::DEFAULT_MAX_PAGE_LIMIT`] as the `u32` that [`buzz_core::filter::clamp_limit`] takes.
 const PAGE_LIMIT_MAX: u32 = buzz_db::DEFAULT_MAX_PAGE_LIMIT as u32;
+
+/// Whether `filter` asks for kind:39000, a channel's metadata.
+pub(crate) fn filter_reads_group_metadata(filter: &Filter) -> bool {
+    filter.kinds.as_ref().is_some_and(|kinds| {
+        kinds
+            .iter()
+            .any(|kind| u32::from(kind.as_u16()) == buzz_core::kind::KIND_NIP29_GROUP_METADATA)
+    })
+}
+
+/// The channels whose kind:39000 `reader` may read without reading the
+/// channel (NIP-MA, see `Db::group_metadata_channels`), looked up once for a
+/// request when any of its `filters` reads kind:39000; empty otherwise, with no
+/// lookup. Pass the result to [`grant_group_metadata`] for each query built
+/// from those filters.
+pub(crate) async fn resolve_group_metadata_channels<'a>(
+    state: &AppState,
+    community: buzz_core::CommunityId,
+    reader: &[u8],
+    mut filters: impl Iterator<Item = &'a Filter>,
+) -> Result<Vec<uuid::Uuid>, buzz_db::DbError> {
+    if !filters.any(filter_reads_group_metadata) {
+        return Ok(Vec::new());
+    }
+    let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
+        return Ok(Vec::new());
+    };
+    state
+        .db
+        .group_metadata_channels(buzz_db::Scope::User(community, reader))
+        .await
+}
+
+/// Let `query` read the kind:39000 of `channels` (see
+/// [`resolve_group_metadata_channels`]) past its channel scope. Only a query
+/// that reads kind:39000 uses them, and only for that kind.
+pub(crate) fn grant_group_metadata(query: &mut EventQuery, channels: &[uuid::Uuid]) {
+    query.group_metadata_channels = channels.to_vec();
+}
 
 /// Convert a single NIP-01 filter into an [`EventQuery`] for the database.
 ///
