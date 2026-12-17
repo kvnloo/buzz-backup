@@ -163,18 +163,20 @@ pub(crate) fn filter_is_group_state_only(filter: &Filter) -> bool {
 /// Channel IDs that `filter` names: its `#h` values, and its `#d` values when
 /// the filter asks only for group-state kinds. Malformed values are skipped.
 pub(crate) fn named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
-    let h = filter
-        .generic_tags
-        .get(&SingleLetterTag::lowercase(Alphabet::H));
-    let d = filter_is_group_state_only(filter)
+    h_named_channels(filter).chain(d_named_channels(filter))
+}
+
+/// Channel IDs that `filter` names with `#d`, when it asks only for group-state
+/// kinds (a `#d` of another kind is no channel). Malformed values are skipped.
+pub(crate) fn d_named_channels(filter: &Filter) -> impl Iterator<Item = Uuid> + '_ {
+    filter_is_group_state_only(filter)
         .then(|| {
             filter
                 .generic_tags
                 .get(&SingleLetterTag::lowercase(Alphabet::D))
         })
-        .flatten();
-    h.into_iter()
-        .chain(d)
+        .flatten()
+        .into_iter()
         .flatten()
         .filter_map(|value| value.parse::<Uuid>().ok())
 }
@@ -970,6 +972,7 @@ mod tests {
                     (member_system, "system".to_owned()),
                     (listed_system, "system".to_owned()),
                 ],
+                ..Default::default()
             },
         );
         state.open_channels_cache.insert(

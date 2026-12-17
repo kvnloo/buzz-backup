@@ -320,6 +320,9 @@ pub async fn handle_admitted_req(
         conn.tenant.community(),
         &pubkey_bytes,
         filters.iter(),
+        &cached_access,
+        &accessible_channels,
+        named_only.ids(),
     )
     .await
     {
@@ -675,7 +678,7 @@ pub async fn handle_admitted_req(
         let filter_queries: Vec<(usize, Option<uuid::Uuid>, EventQuery)> = filters
             .iter()
             .enumerate()
-            .map(|(idx, filter)| {
+            .filter_map(|(idx, filter)| {
                 // Use per-filter #h channel scope when available, falling back to the
                 // subscription-level channel_id. This prevents unrelated accessible-channel
                 // rows from consuming the LIMIT when filters target specific channels but
@@ -694,6 +697,20 @@ pub async fn handle_admitted_req(
                         })
                         .or(channel_id)
                 };
+                // A filter that names channels none of which this reader may
+                // read, for what it asks, reads nothing: it never reaches the
+                // database, as in COUNT. The request is admitted as a whole
+                // when any filter's channel is readable, so a private channel
+                // whose kind:39000 the reader may read must not admit a
+                // separate filter for another kind of it.
+                let filter_scope = super::system_channels::filter_channel_scope(
+                    filter,
+                    &accessible_channels,
+                    &named_only,
+                );
+                if names_only_unreadable_channels(filter, &filter_scope, &group_metadata_channels) {
+                    return None;
+                }
                 let mut params = filter_to_query_params(
                     filter,
                     per_filter_channel,
@@ -706,11 +723,6 @@ pub async fn handle_admitted_req(
                     token_channel_ids.as_deref(),
                 );
                 params.before_id = before_ids.get(idx).cloned().flatten();
-                let filter_scope = super::system_channels::filter_channel_scope(
-                    filter,
-                    &accessible_channels,
-                    &named_only,
-                );
                 apply_channel_scope_to_query(
                     &mut params,
                     filter,
@@ -721,14 +733,15 @@ pub async fn handle_admitted_req(
                 // SQL visibility pushdown (author-only and shared-gated kinds) before ORDER/LIMIT.
                 params.reader = Some(pubkey_bytes.clone());
                 grant_group_metadata(&mut params, filter, &group_metadata_channels, &filter_scope);
-                (idx, per_filter_channel, params)
+                Some((idx, per_filter_channel, params))
             })
             .collect();
 
-        let admits_group_metadata: Vec<bool> = filter_queries
-            .iter()
-            .map(|(_, _, params)| params.admits_group_metadata())
-            .collect();
+        // By filter index: a filter that was skipped has no query.
+        let mut admits_group_metadata = vec![false; filters.len()];
+        for (idx, _, params) in &filter_queries {
+            admits_group_metadata[*idx] = params.admits_group_metadata();
+        }
 
         // Phase 2 — DB reads, bounded-concurrent. `buffered` (not `buffer_unordered`)
         // yields results in input order, so phase 3 observes filters in their
@@ -1561,26 +1574,89 @@ pub(crate) fn filter_reads_group_metadata(filter: &Filter) -> bool {
 }
 
 /// The channels whose kind:39000 `reader` may read without reading the
-/// channel (NIP-MA, see `Db::group_metadata_channels`), looked up once for a
-/// request when any of its `filters` reads kind:39000; empty otherwise, with no
-/// lookup. Pass the result to [`grant_group_metadata`] for each query built
-/// from those filters.
+/// channel (NIP-MA, see `Db::group_metadata_channels`), for a request when any
+/// of its `filters` reads kind:39000; empty otherwise. Pass the result to
+/// [`grant_group_metadata`] for each query built from those filters.
+///
+/// The grants come with the reader's `access`, in the read of its memberships
+/// (a cached entry is shared and dropped like the memberships are), so a
+/// reader with no authority channel costs nothing extra. A cached entry that
+/// predates a channel created on another pod misses it, so a channel that a
+/// kind:39000 filter names and that the reader can read in no other way (not
+/// in `implicit` or `named_only`, which are what it reads of its own channels
+/// now) is confirmed against the database, unless this request read the grants
+/// itself: a verified grant joins the request's own list, as
+/// [`confirm_requested_channel_access`] repairs the channels. A live
+/// subscription's scope is fixed at registration, so a stale miss would
+/// otherwise last until the client resubscribed.
 pub(crate) async fn resolve_group_metadata_channels<'a>(
     state: &AppState,
     community: buzz_core::CommunityId,
     reader: &[u8],
-    mut filters: impl Iterator<Item = &'a Filter>,
+    filters: impl Iterator<Item = &'a Filter> + Clone,
+    access: &crate::state::ChannelAccess,
+    implicit: &[uuid::Uuid],
+    named_only: &[uuid::Uuid],
 ) -> Result<Vec<uuid::Uuid>, buzz_db::DbError> {
-    if !filters.any(filter_reads_group_metadata) {
+    if !filters.clone().any(filter_reads_group_metadata) {
         return Ok(Vec::new());
     }
     let Ok(reader) = nostr::PublicKey::from_slice(reader) else {
         return Ok(Vec::new());
     };
-    state
-        .db
-        .group_metadata_channels(buzz_db::Scope::User(community, reader))
-        .await
+    let mut grants = access.metadata_grants().to_vec();
+    if access.read_member_half() {
+        return Ok(grants);
+    }
+    let mut seen: HashSet<uuid::Uuid> = grants.iter().copied().collect();
+    seen.extend(implicit);
+    seen.extend(named_only);
+    let unconfirmed: Vec<uuid::Uuid> = filters
+        .filter(|filter| filter_reads_group_metadata(filter))
+        .flat_map(super::system_channels::named_channels)
+        .filter(|channel| seen.insert(*channel))
+        .take(MAX_EXPLICIT_CHANNEL_VALUES)
+        .collect();
+    if !unconfirmed.is_empty() {
+        grants.extend(
+            state
+                .db
+                .group_metadata_channels_among(
+                    crate::state::user_scope(community, &reader.to_bytes())?,
+                    &unconfirmed,
+                )
+                .await?,
+        );
+    }
+    Ok(grants)
+}
+
+/// Whether `filter` names channels (`#h`, or `#d` of a group-state filter) and
+/// the reader may read none of them for what the filter asks, so it reads
+/// nothing and is not queried. `readable` is the filter's own channel scope
+/// ([`super::system_channels::filter_channel_scope`], computed once for the
+/// filter); for a filter that reads kind:39000, one of the reader's
+/// `metadata_grants` (NIP-MA) is readable too.
+///
+/// A row has to match every tag the filter names, so `#h` and `#d` each need a
+/// readable channel of their own: a readable `#h` channel does not admit a
+/// `#d` lookup of a private one, and the reverse. Within one tag the names are
+/// alternatives, so one readable name is enough.
+pub(crate) fn names_only_unreadable_channels(
+    filter: &Filter,
+    readable: &[uuid::Uuid],
+    metadata_grants: &[uuid::Uuid],
+) -> bool {
+    let reads_metadata = filter_reads_group_metadata(filter);
+    let may_read = |channel: &uuid::Uuid| {
+        readable.contains(channel) || (reads_metadata && metadata_grants.contains(channel))
+    };
+    let unreadable = |names: &mut dyn Iterator<Item = uuid::Uuid>| {
+        let mut names = names.peekable();
+        names.peek().is_some() && !names.any(|channel| may_read(&channel))
+    };
+    unreadable(&mut super::system_channels::h_named_channels(filter))
+        || unreadable(&mut super::system_channels::d_named_channels(filter))
 }
 
 /// `channels` narrowed to what a channel-scoped token may touch. The channels
@@ -2724,6 +2800,114 @@ mod tests {
     }
 
     /// Each channel pin on a history query maps to the scope that names it.
+    /// A filter naming a channel the reader has no read of for what it asks
+    /// is skipped before its query. A private channel whose kind:39000 the
+    /// reader may read without the channel does not admit a filter for its
+    /// other kinds; one that names no channel is never skipped. A filter that
+    /// names channels with both `#h` and `#d` needs a readable channel under
+    /// each: a readable `#h` channel does not admit a `#d` lookup of a private
+    /// one, and the reverse.
+    /// Mutation: ignore the kind (`reads_metadata` true always) → the kind:39001
+    /// filter is queried (RED); skip only filters naming no readable channel
+    /// when `metadata_grants` is empty → the 39000 grant is dropped (RED); take
+    /// `#h` and `#d` names as one set again (`any` over both) → the sibling
+    /// filter is queried (RED).
+    #[test]
+    fn a_filter_naming_only_unreadable_channels_is_not_queried() {
+        let private = uuid::Uuid::new_v4();
+        let readable = uuid::Uuid::new_v4();
+        let filter = |json: serde_json::Value| -> Filter { serde_json::from_value(json).unwrap() };
+        let by_h = |kinds: serde_json::Value, channel: uuid::Uuid| {
+            filter(serde_json::json!({"kinds": kinds, "#h": [channel.to_string()]}))
+        };
+        let grants = [private];
+        // The metadata grant admits the kind:39000 filter, not the others.
+        assert!(!names_only_unreadable_channels(
+            &by_h(serde_json::json!([39000]), private),
+            &[],
+            &grants
+        ));
+        assert!(names_only_unreadable_channels(
+            &by_h(serde_json::json!([39001]), private),
+            &[],
+            &grants
+        ));
+        // A readable channel admits any kind; a mixed list is read for the readable one.
+        assert!(!names_only_unreadable_channels(
+            &by_h(serde_json::json!([9]), readable),
+            &[readable],
+            &[]
+        ));
+        let both = filter(
+            serde_json::json!({"kinds": [9], "#h": [private.to_string(), readable.to_string()]}),
+        );
+        assert!(!names_only_unreadable_channels(&both, &[readable], &grants));
+        // Naming no channel is never skipped, nor is a grant-less reader of nothing named.
+        assert!(!names_only_unreadable_channels(
+            &filter(serde_json::json!({"kinds": [9]})),
+            &[],
+            &[]
+        ));
+        assert!(names_only_unreadable_channels(
+            &by_h(serde_json::json!([9]), private),
+            &[],
+            &[]
+        ));
+    }
+
+    /// A filter with `#h` of a readable channel and `#d` of a private one is
+    /// skipped, as is the reverse, though the union of its names holds a
+    /// readable channel; with a readable channel under each tag it is read, and
+    /// a metadata grant is readable under `#d`.
+    /// Mutation: take `#h` and `#d` names as one set again → the first two
+    /// cases are queried (RED).
+    #[test]
+    fn the_h_and_d_names_of_a_filter_are_each_checked() {
+        let private = uuid::Uuid::new_v4();
+        let readable = uuid::Uuid::new_v4();
+        let filter = |json: serde_json::Value| -> Filter { serde_json::from_value(json).unwrap() };
+        let mixed = |kinds: serde_json::Value, h: uuid::Uuid, d: uuid::Uuid| {
+            filter(serde_json::json!({
+                "kinds": kinds, "#h": [h.to_string()], "#d": [d.to_string()]
+            }))
+        };
+        // A readable `#h` does not admit a private `#d`, and the reverse.
+        assert!(names_only_unreadable_channels(
+            &mixed(serde_json::json!([39000]), readable, private),
+            &[readable],
+            &[]
+        ));
+        assert!(names_only_unreadable_channels(
+            &mixed(serde_json::json!([39000]), private, readable),
+            &[readable],
+            &[]
+        ));
+        // A readable channel under each tag is read.
+        assert!(!names_only_unreadable_channels(
+            &mixed(serde_json::json!([39000]), readable, readable),
+            &[readable],
+            &[]
+        ));
+        // The metadata grant is a read of the `#d` channel's kind:39000 only
+        // while the `#h` side is readable too; for another kind it is not.
+        assert!(!names_only_unreadable_channels(
+            &mixed(serde_json::json!([39000]), readable, private),
+            &[readable],
+            &[private]
+        ));
+        assert!(names_only_unreadable_channels(
+            &mixed(serde_json::json!([39001]), readable, private),
+            &[readable],
+            &[private]
+        ));
+        // `#d` of a filter that is not group-state only names no channel.
+        assert!(!names_only_unreadable_channels(
+            &mixed(serde_json::json!([39000, 9]), readable, private),
+            &[readable],
+            &[]
+        ));
+    }
+
     #[test]
     fn channel_scoped_query_names_every_key_it_reads() {
         let community = buzz_core::tenant::CommunityId::from_uuid(uuid::Uuid::new_v4());

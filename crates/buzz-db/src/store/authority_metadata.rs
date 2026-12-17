@@ -14,26 +14,47 @@ use crate::error::{DbError, Result};
 use crate::{Db, Scope};
 use buzz_datastore_tracing::datastore_span;
 
-/// The channels whose kind:39000 a user may read without reading the channel:
-/// [`Db::group_metadata_channels`]. `$1` is the community, `$2` the user.
+/// The two arms of [`GROUP_METADATA_CHANNELS_SQL`], with `$extra` ANDed onto
+/// each arm's `channels c` predicate: the channels whose kind:39000 a user may
+/// read without reading the channel. `$1` is the community, `$2` the user.
 ///
 /// Each branch seeks an index: the authority by the partial index on the
 /// channels that name one, the creator by `idx_channels_created_by`. The
 /// creator's branch looks for a list the authority signed for the channel, by
 /// the authority's `(pubkey, kind)` rows, live or taken down: a list taken
 /// down is still the first list.
-pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = "SELECT c.id FROM channels c \
-     WHERE c.community_id = $1 AND c.membership_authority = $2 \
-       AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
-     UNION \
-     SELECT c.id FROM channels c \
-     WHERE c.community_id = $1 AND c.created_by = $2 \
-       AND c.membership_authority IS NOT NULL \
-       AND c.deleted_at IS NULL AND c.visibility::text <> 'open' \
-       AND NOT EXISTS (SELECT 1 FROM events l \
-                       WHERE l.community_id = c.community_id \
-                         AND l.pubkey = c.membership_authority \
-                         AND l.kind = 39002 AND l.channel_id = c.id)";
+macro_rules! group_metadata_channels_sql {
+    ($extra:literal) => {
+        concat!(
+            "SELECT c.id FROM channels c \
+             WHERE c.community_id = $1 AND c.membership_authority = $2 \
+               AND c.deleted_at IS NULL AND c.visibility::text <> 'open'",
+            $extra,
+            " UNION \
+             SELECT c.id FROM channels c \
+             WHERE c.community_id = $1 AND c.created_by = $2 \
+               AND c.membership_authority IS NOT NULL \
+               AND c.deleted_at IS NULL AND c.visibility::text <> 'open'",
+            $extra,
+            " AND NOT EXISTS (SELECT 1 FROM events l \
+                               WHERE l.community_id = c.community_id \
+                                 AND l.pubkey = c.membership_authority \
+                                 AND l.kind = 39002 AND l.channel_id = c.id)"
+        )
+    };
+}
+pub(crate) use group_metadata_channels_sql;
+
+/// The channels whose kind:39000 a user may read without reading the channel:
+/// [`Db::group_metadata_channels`]. `$1` is the community, `$2` the user. The
+/// reader's member-channel read selects the same arms with its memberships
+/// (`channel_members::get_member_channels_read_at`), apart from them, so a
+/// grant can never widen the reader's channels.
+pub(crate) const GROUP_METADATA_CHANNELS_SQL: &str = group_metadata_channels_sql!("");
+
+/// [`GROUP_METADATA_CHANNELS_SQL`] limited to the channels in `$3`:
+/// [`Db::group_metadata_channels_among`].
+const GROUP_METADATA_CHANNELS_AMONG_SQL: &str = group_metadata_channels_sql!(" AND c.id = ANY($3)");
 
 /// Which of the candidates ($3) may read the kind:39000 of channel $2 in
 /// community $1 without being members: [`Db::group_metadata_readers`]. The
@@ -101,6 +122,31 @@ impl Db {
         Ok(sqlx::query_scalar(GROUP_METADATA_CHANNELS_SQL)
             .bind(community_id.as_uuid())
             .bind(user.to_bytes().as_slice())
+            .fetch_all(&self.pool)
+            .await?)
+    }
+
+    /// Which of `channels` `user` may read the kind:39000 of without reading
+    /// the channel (NIP-MA): [`Db::group_metadata_channels`] restricted to
+    /// those channels, so a reader whose cached grants predate a channel can
+    /// confirm the few it names with one query.
+    ///
+    /// Scope: [`Scope::User`].
+    #[datastore_span(name = "group_metadata_channels_among", system = "postgresql")]
+    pub async fn group_metadata_channels_among(
+        &self,
+        scope: Scope,
+        channels: &[Uuid],
+    ) -> Result<Vec<Uuid>> {
+        let Scope::User(community_id, user) = &scope else {
+            return Err(DbError::InvalidData(
+                "group_metadata_channels_among needs a user scope".into(),
+            ));
+        };
+        Ok(sqlx::query_scalar(GROUP_METADATA_CHANNELS_AMONG_SQL)
+            .bind(community_id.as_uuid())
+            .bind(user.to_bytes().as_slice())
+            .bind(channels)
             .fetch_all(&self.pool)
             .await?)
     }

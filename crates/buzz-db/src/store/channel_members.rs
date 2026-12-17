@@ -11,6 +11,7 @@ use uuid::Uuid;
 
 use crate::channel::{row_to_channel_record, ChannelRecord};
 use crate::error::{DbError, Result};
+use crate::store::authority_metadata::group_metadata_channels_sql;
 use crate::{CommunityTx, Db, ReadAt, Scope};
 use buzz_core::{
     kind::{KIND_NIP29_GROUP_ADMINS, KIND_NIP29_GROUP_MEMBERS},
@@ -1968,6 +1969,13 @@ pub struct ChannelSet {
     pub implicit: Vec<Uuid>,
     /// Channels of every other type, with the type as text.
     pub named_only: Vec<(Uuid, String)>,
+    /// Channels whose kind:39000 the reader may read without reading the
+    /// channel (NIP-MA, [`crate::Db::group_metadata_channels`]). Only a
+    /// member-channel read fills it, in the same statement as the
+    /// memberships but apart from them: a grant is no membership and is in
+    /// neither of the sets above, so it can never widen the reader's
+    /// channels.
+    pub metadata_grants: Vec<Uuid>,
 }
 
 impl FromIterator<(Uuid, String)> for ChannelSet {
@@ -1998,7 +2006,8 @@ pub async fn get_member_channel_ids(
 }
 
 /// Every channel where the pubkey is an active member with read authority (not
-/// a writer), split by type, with
+/// a writer), split by type, and the channels whose kind:39000 it may read
+/// without the channel ([`ChannelSet::metadata_grants`]), with
 /// when its connection was checked out. Its implicit half is
 /// [`get_member_channel_ids`]; its named-only half is the member part of
 /// [`get_readable_named_only_channels`].
@@ -2017,26 +2026,37 @@ pub async fn get_member_channels_read_at(
     )
     .await?;
     let read_at = std::time::Instant::now();
-    let rows: Vec<(Uuid, String)> = sqlx::query_as(
-        r#"
-        SELECT c.id, c.channel_type::text
-        FROM channels c
-        WHERE c.community_id = $1 AND c.deleted_at IS NULL
-          AND c.id = ANY(ARRAY(
-            SELECT cm.channel_id FROM channel_members cm
-            WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL
-              AND cm.role::text <> 'writer'
-          ))
-        "#,
-    )
+    // One statement, so the grants and the memberships are one snapshot, and
+    // a reader with no authority channel costs no round trip of its own for
+    // them. A grant row carries no type and is kept out of the member sets.
+    // scope-lint: manual: both arms pin community_id = $1
+    let rows: Vec<(Uuid, Option<String>, bool)> = sqlx::query_as(concat!(
+        "SELECT c.id, c.channel_type::text, false FROM channels c \
+         WHERE c.community_id = $1 AND c.deleted_at IS NULL \
+           AND c.id = ANY(ARRAY( \
+             SELECT cm.channel_id FROM channel_members cm \
+             WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL \
+               AND cm.role::text <> 'writer')) \
+         UNION ALL \
+         SELECT g.id, NULL, true FROM (",
+        group_metadata_channels_sql!(""),
+        ") g"
+    ))
     .bind(community_id.as_uuid())
     .bind(pubkey)
     .fetch_all(&mut *connection)
     .await?;
-    Ok(ReadAt {
-        value: rows.into_iter().collect(),
-        read_at,
-    })
+    let mut members = Vec::new();
+    let mut metadata_grants = Vec::new();
+    for (id, channel_type, grant) in rows {
+        match channel_type {
+            Some(channel_type) if !grant => members.push((id, channel_type)),
+            _ => metadata_grants.push(id),
+        }
+    }
+    let mut value: ChannelSet = members.into_iter().collect();
+    value.metadata_grants = metadata_grants;
+    Ok(ReadAt { value, read_at })
 }
 
 /// The open half of [`get_accessible_channel_ids`]: listed open channels of

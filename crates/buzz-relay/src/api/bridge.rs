@@ -2126,16 +2126,22 @@ async fn query_member_events(
         .map_err(|e| internal_error(&format!("channel access lookup: {e}")))?;
     // A strong read must see the caller's own just-accepted write, such as a
     // system channel it just created, even on a pod that has not yet received
-    // the write's invalidation. When it needs named-only channels, its member
-    // half is read fresh; the cached open half is kept.
+    // the write's invalidation. When it needs named-only channels or reads
+    // channel metadata, its member half is read fresh; the cached open half is
+    // kept.
     let strong = raw_filters
         .iter()
         .any(|raw| matches!(extract_consistency(raw), Consistency::Strong));
+    // The same goes for a grant to read a channel's kind:39000 (NIP-MA), which
+    // the member half carries: a channel created on another pod is missing from
+    // a cached one.
     if strong
-        && crate::handlers::system_channels::filters_need_named_only_channels(
+        && (crate::handlers::system_channels::filters_need_named_only_channels(
             &filters,
             &access.implicit,
-        )
+        ) || filters
+            .iter()
+            .any(crate::handlers::req::filter_reads_group_metadata))
     {
         state
             .refresh_member_channels(tenant.community(), &pubkey_bytes, &mut access)
@@ -2490,6 +2496,9 @@ async fn query_member_events(
         tenant.community(),
         &pubkey_bytes,
         filters.iter(),
+        &access,
+        &accessible_channels,
+        named_only.ids(),
     )
     .await
     .map_err(|e| db_read_error("group metadata lookup error", &e))?;
@@ -2928,6 +2937,9 @@ async fn count_member_events(
         tenant.community(),
         &pubkey_bytes,
         filters.iter(),
+        &access,
+        &accessible_channels,
+        named_only.ids(),
     )
     .await
     .map_err(|e| db_read_error("group metadata lookup error", &e))?;

@@ -137,6 +137,9 @@ pub async fn handle_count(
         conn.tenant.community(),
         &pubkey_bytes,
         filters.iter(),
+        &cached_access,
+        &accessible_channels,
+        named_only.ids(),
     )
     .await
     {
