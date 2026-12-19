@@ -1155,6 +1155,12 @@ pub static V1_READ_STATE_SIGNAL_ENABLED: Startup<bool> = startup(
     Parse::Lenient(false, exactly_true),
     "Send and advertise the Buzz v1 read-state signal (exactly true); needs v1 enabled.",
 );
+pub static V1_SKIP_AGENTS_ONLY_THREADS_ENABLED: Startup<bool> = startup(
+    "BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED",
+    V1,
+    Parse::Lenient(false, exactly_true),
+    "Ignore agents-only replies for Buzz v1 thread unread and previews (exactly true); needs v1 enabled.",
+);
 pub static MEMBERSHIP_SNAPSHOT_ENABLED: Startup<bool> = startup(
     "BUZZ_MEMBERSHIP_SNAPSHOT_ENABLED",
     V1,
@@ -1888,6 +1894,7 @@ static STARTUP: &[&dyn StartupSetting] = &[
     &V1_ENABLED,
     &V1_RETENTION_SECONDS,
     &V1_READ_STATE_SIGNAL_ENABLED,
+    &V1_SKIP_AGENTS_ONLY_THREADS_ENABLED,
     &MEMBERSHIP_SNAPSHOT_ENABLED,
     &MEMBERSHIP_PUBLIC_ENABLED,
     &LIVE_MENTIONS_ENABLED,

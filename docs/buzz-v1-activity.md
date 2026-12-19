@@ -98,7 +98,11 @@ not this API.
 - **`preview`** is what to show. For a conversation it follows the channel
   window's rule: a message with no parent, or a depth-1 reply broadcast to the
   channel. A message tagged `["audience","agents"]` is never a conversation's
-  preview; a thread's preview is its newest reply, whatever its audience. The
+  preview. By default a thread's preview is its newest reply, whatever its
+  audience; when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set on the
+  relay, a thread's preview is its newest reply that
+  [earns attention](#what-earns-attention) instead (so an agents-only reply
+  never becomes a thread's preview or moves its row). The
   latest edit of a conversation's preview is applied to its text; a thread's
   preview is the reply as stored. `preview.created_at` is the author's time,
   for display only. A deleted message is never returned: the row falls back to
@@ -113,11 +117,14 @@ not this API.
   - conversation: its preview is someone else's and arrived after your read
     position, or you flagged it unread. A reply that is not broadcast never
     makes a conversation unread.
-  - thread: its newest reply is someone else's and arrived after your read
-    position, and you were last part of it (posted, were replied to, were
-    tagged, by a reply that [earns attention](#what-earns-attention)) within
-    30 days, or you follow it, however long ago that was. Or you flagged it
-    unread.
+  - thread: its newest reply (or, when
+    `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`, its newest reply that
+    [earns attention](#what-earns-attention)) is someone else's and arrived
+    after your read position, and you were last part of it (posted, or were
+    replied to or tagged by a reply that [earns attention](#what-earns-attention))
+    within 30 days, or you follow it, however long ago that was. Or you flagged
+    it unread. A thread whose only replies are for agents only is not listed
+    and not unread while that setting is on.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
@@ -145,22 +152,28 @@ not this API.
 
 A message earns attention unless it is tagged `["audience","agents"]`: a
 message meant only for agents, such as coordination between them. One that
-earns none is stored, delivered and shown like any other, and a thread's row
-still moves to it and previews it. It never makes a conversation unread, is
-never a mention row or counted in `totals.mention`, and does not bring back a
-hidden DM (NIP-DV). That holds even when it tags you: agents use this tag
-exactly when people need not look. Any other `audience` value, or none, is for
-everyone. A reply for agents only does not make anyone but its author part of
-its thread: tagging you, or answering your message, puts no thread on your
-list.
+earns none is stored, delivered and shown like any other. It never makes a
+conversation unread, is never a mention row or counted in `totals.mention`, and
+does not bring back a hidden DM (NIP-DV). That holds even when it tags you:
+agents use this tag exactly when people need not look. Any other `audience`
+value, or none, is for everyone. A reply for agents only does not make anyone
+but its author part of its thread: tagging you, or answering your message, puts
+no thread on your list.
+
+For threads, this rule is gated behind
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` (off by default; needs
+`BUZZ_V1_ENABLED=true`). With the setting off, a thread's row still moves to an
+agents-only reply, previews it, and turns unread for people already in the
+thread. With the setting on, an agents-only reply never becomes a thread's
+preview, moves its row, or marks it unread for people; a later reply that earns
+attention still does, and a thread already marked unread stays unread.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
-the conversation preview, mentions, thread membership and DM resurfacing
-cannot disagree, and a later signal is added there. A client applying live
-events to its rows uses the same rule (below). A thread's unread and push do
-not use it yet: a thread you are part of still goes unread on a reply for
-agents only, and push still wakes for one.
+the conversation preview, thread preview and unread (when enabled), mentions,
+thread membership and DM resurfacing cannot disagree, and a later signal is
+added there. A client applying live events to its rows uses the same rule
+(below). Push does not use this rule by default yet.
 
 A row has no mention count. To mark a conversation or thread as holding an
 unread mention, look at the unread mention rows: each carries `channel_id`, and
@@ -372,8 +385,9 @@ again.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, whatever its audience. A message that tags you is a mention
-  only when it earns attention.
+  thread's row — skipping `["audience","agents"]` replies when
+  `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled on the relay. A
+  message that tags you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -628,7 +642,7 @@ relay and agree on every device.
 | Table | One row per | Holds |
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply with its arrival and text |
+| `thread_heads` | thread with a reply | newest reply (or newest reply that earns attention when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`) with its arrival, text and `verified_received_at` |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -765,7 +779,15 @@ These are accepted. Each is rare, and the counters above watch the first two.
 - The rebuild examines a conversation's newest 512 events and a thread's newest
   512 replies. A conversation whose newest 512 events hold no top-level message
   (a channel where everything since is reactions, edits or thread replies)
-  shows no preview until a new one arrives.
+  shows no preview until a new one arrives. When
+  `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set and a thread's newest
+  512 replies are all for agents only, a rebuild walks backward in 512-reply
+  chunks (up to 16 extra chunks, 8,704 replies total) so a real reply buried
+  behind a long run of agents-only replies is still found; past that bound, the
+  thread shows no preview until a new attention-earning reply arrives. On
+  steady-state reads, `thread_heads.verified_received_at` records the newest
+  reply arrival a fill scan has already verified, so quiet tails do not
+  re-check attention tags or rescan replies on subsequent list reads.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -783,7 +805,7 @@ These are accepted. Each is rare, and the counters above watch the first two.
   deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110. They include search's 0125 and 0126, described in
+including 20261209170110 and 20261219190814. They include search's 0125 and 0126, described in
 [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
@@ -800,7 +822,15 @@ default, no CHECK and no index; only "mark unread from here" writes them, with
 the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
-position is never returned.
+position is never returned. 20261219190814 adds one nullable column,
+`thread_heads.verified_received_at`, with no default, no CHECK and no index;
+only relays with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` read or write
+it. Apply 20261219190814 before enabling
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning that setting on
+repairs existing `thread_heads` rows whose cached preview was agents-only on
+read (or ahead of time with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true
+buzz-admin warm-activity`); turning it back off restores main's behavior on the
+next read without losing data.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.

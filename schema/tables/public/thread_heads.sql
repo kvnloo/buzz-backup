@@ -14,6 +14,9 @@ CREATE TABLE thread_heads (
     -- Author time of the newest stored reply the row accounts for. NULL until
     -- the on-read fill has merged the thread's stored history.
     seen_at TIMESTAMPTZ,
+    -- Relay arrival of the newest live reply a fill scan verified for this
+    -- thread, so a tail of agents-only replies is not re-checked on every read.
+    verified_received_at TIMESTAMPTZ,
     updated_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (community_id, root_id)
 );

@@ -207,10 +207,10 @@ pub(crate) fn stage(
     };
     let kind = u32::from(event.kind.as_u16());
     let staged = tx.channel_activity(channel);
-    if let Some(root) = root {
-        staged.seen(root, created_at);
-    }
     if kind == KIND_STREAM_MESSAGE_EDIT {
+        if let Some(root) = root {
+            staged.seen(root, created_at);
+        }
         if let Some(target) = edit_target(event) {
             staged.edit(StagedEdit {
                 target,
@@ -222,6 +222,9 @@ pub(crate) fn stage(
         return;
     }
     if !ELIGIBLE_KINDS.contains(&(kind as i32)) {
+        if let Some(root) = root {
+            staged.seen(root, created_at);
+        }
         return;
     }
     let author = event.pubkey.to_bytes();
@@ -235,12 +238,24 @@ pub(crate) fn stage(
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
     let earns = buzz_core::attention::earns_attention(event);
+    let skip_quiet_thread = skip_agents_only_threads();
+    if let Some(root) = root {
+        // When agents-only replies are skipped for thread unread and previews,
+        // leave `thread_heads.seen_at` alone on quiet replies so the next read
+        // verifies the quiet burst (and heals any lost ordinary reply) once and
+        // records `verified_received_at`.
+        if !skip_quiet_thread || earns {
+            staged.seen(root, created_at);
+        }
+    }
     // A message that earns no attention is never a conversation's preview.
     if top_level && earns {
         keep_newer(&mut staged.head, message.clone());
     }
     if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
-        keep_newer(&mut thread.newest, message);
+        if !skip_quiet_thread || earns {
+            keep_newer(&mut thread.newest, message);
+        }
     }
 
     // The author has read their own message. A broadcast reply sits in both
@@ -452,6 +467,27 @@ fn writer_enabled() -> bool {
 /// `warm_activity` first. Call it once, before serving.
 pub fn set_writer_enabled(enabled: bool) {
     WRITER_ENABLED.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// Whether agents-only replies (`["audience","agents"]`) are ignored for
+/// `thread_heads` previews and unread state. Off by default; set once at relay
+/// startup from `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`.
+static SKIP_AGENTS_ONLY_THREADS: std::sync::atomic::AtomicBool =
+    std::sync::atomic::AtomicBool::new(false);
+
+pub(super) fn skip_agents_only_threads() -> bool {
+    SKIP_AGENTS_ONLY_THREADS.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Configure whether the activity writer ignores agents-only replies when
+/// updating `thread_heads`.
+///
+/// Off by default: any reply updates a thread's preview and unread state. On,
+/// agents-only replies leave `thread_heads` alone so only attention-earning
+/// replies update a thread's preview or mark it unread for people. Call once
+/// at startup, before serving.
+pub fn set_skip_agents_only_threads(enabled: bool) {
+    SKIP_AGENTS_ONLY_THREADS.store(enabled, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Hand a committed transaction's contributions to the background writer.
@@ -941,14 +977,21 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) ->
     .execute(tx.conn())
     .await?;
     if !roots.is_empty() {
-        sqlx::query(
+        let sql = if skip_agents_only_threads() {
+            "UPDATE thread_heads SET seen_at = NULL, verified_received_at = NULL, \
+                updated_at = clock_timestamp() \
+             WHERE community_id = $1 AND root_id = ANY($2) \
+                AND (seen_at IS NOT NULL OR verified_received_at IS NOT NULL)"
+        } else {
             "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
-             WHERE community_id = $1 AND root_id = ANY($2) AND seen_at IS NOT NULL",
-        )
-        .bind(community.as_uuid())
-        .bind(&roots)
-        .execute(tx.conn())
-        .await?;
+             WHERE community_id = $1 AND root_id = ANY($2) AND seen_at IS NOT NULL"
+        };
+        // scope-lint: manual: static branch SQL, both bind community_id = $1 on thread_heads
+        sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(community.as_uuid())
+            .bind(&roots)
+            .execute(tx.conn())
+            .await?;
     }
     tx.commit().await
 }
@@ -1072,11 +1115,58 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
 }
 
 /// The same for a thread row.
-pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
+///
+/// When `track_verified` is true, also maintain `verified_received_at` so quiet
+/// tails of agents-only replies are not re-checked on every read. When
+/// `staged_deleted` is set, a staged reply deleted before the writer flushes
+/// clears `seen_at` (and `verified_received_at` when tracked) and bumps
+/// `updated_at` so the next read rebuilds the thread and recovers any older
+/// live reply from the same batch.
+pub(super) fn thread_merge_sql(
+    seen_new: &str,
+    seen_first: &str,
+    track_verified: bool,
+    staged_deleted: Option<&str>,
+) -> String {
     const ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
         > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
         OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
-    let (seen, seen_changed) = seen_sql(seen_new, seen_first);
+    let (seen_keep, seen_changed) = seen_sql(seen_new, seen_first);
+    let (seen, updated, extra_where) = match staged_deleted {
+        Some(deleted) => (
+            format!("CASE WHEN {deleted} THEN NULL::timestamptz ELSE {seen_keep} END"),
+            format!(
+                "CASE WHEN {ACTIVITY} OR {deleted} THEN clock_timestamp() ELSE h.updated_at END"
+            ),
+            format!(" OR ({deleted})"),
+        ),
+        None => (
+            seen_keep,
+            format!("CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END"),
+            String::new(),
+        ),
+    };
+    let (verified_set, verified_where) = if track_verified {
+        let verified_expr = match staged_deleted {
+            Some(deleted) => format!(
+                "CASE WHEN {deleted} THEN NULL::timestamptz \
+                 ELSE GREATEST(h.verified_received_at, EXCLUDED.verified_received_at) END"
+            ),
+            None => "CASE WHEN h.seen_at IS NULL THEN EXCLUDED.verified_received_at \
+                 ELSE GREATEST(h.verified_received_at, EXCLUDED.verified_received_at) END"
+                .to_owned(),
+        };
+        (
+            format!(", verified_received_at = {verified_expr}"),
+            " OR (EXCLUDED.verified_received_at IS NOT NULL \
+             AND (h.verified_received_at IS NULL \
+             OR EXCLUDED.verified_received_at > h.verified_received_at \
+             OR h.seen_at IS NULL))"
+                .to_owned(),
+        )
+    } else {
+        (String::new(), String::new())
+    };
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
             seen_at = {seen}, \
@@ -1090,8 +1180,8 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
                 THEN EXCLUDED.activity_pubkey ELSE h.activity_pubkey END, \
             activity_text = CASE WHEN {ACTIVITY} \
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
-            updated_at = CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {ACTIVITY}"
+            updated_at = {updated}{verified_set} \
+         WHERE {seen_changed} OR {ACTIVITY}{verified_where}{extra_where}"
     )
 }
 
@@ -1183,22 +1273,36 @@ async fn apply_one(
         .execute(&mut *conn)
         .await?;
     }
+    let track_verified = skip_agents_only_threads();
     for (root, thread) in &staged.threads {
-        // The newest reply only while it is still live, as for a head.
+        // The newest reply only while it is still live, as for a head. If a
+        // staged reply was deleted before this flush ran, distrust the row so
+        // the next read rebuilds it and recovers any older reply from the same
+        // batch.
+        let (verified_col, verified_val) = if track_verified {
+            (", verified_received_at", ", NULL::timestamptz")
+        } else {
+            ("", "")
+        };
         // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
         let sql = format!(
             "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
                 activity_id, activity_created_at, activity_pubkey, activity_text, \
-                seen_at, updated_at) \
+                seen_at, updated_at{verified_col}) \
              SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
-                NULL, clock_timestamp() \
+                NULL, clock_timestamp(){verified_val} \
              FROM (SELECT) one \
              LEFT JOIN LATERAL ( \
                 SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
                     $7::bytea AS pubkey, $8::text AS text \
                 FROM events {REPLY_LIVE} \
              ) live ON true {merge}",
-            merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
+            merge = thread_merge_sql(
+                &not_future("$9::timestamptz"),
+                "NULL::timestamptz",
+                track_verified,
+                Some("($5::bytea IS NOT NULL AND EXCLUDED.activity_id IS NULL)"),
+            ),
         );
         let newest = thread.newest.as_ref();
         sqlx::query(sqlx::AssertSqlSafe(sql))

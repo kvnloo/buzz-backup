@@ -114,7 +114,12 @@ fn conversations_sql() -> String {
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history; a followed thread
 /// is outside it, listed and unread however long ago the person engaged.
-fn threads_sql() -> String {
+fn threads_sql(skip_agents_only_threads: bool) -> String {
+    let earns = if skip_agents_only_threads {
+        format!(" AND {}", earns_attention_sql("e.tags"))
+    } else {
+        String::new()
+    };
     format!(
         r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
         f.channel_id, f.root_id, h.activity_at AS sort_at,
@@ -134,7 +139,7 @@ fn threads_sql() -> String {
         AND {legacy}
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
-        AND e.id = h.activity_id AND e.deleted_at IS NULL
+        AND e.id = h.activity_id AND e.deleted_at IS NULL{earns}
     WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND h.activity_at IS NOT NULL
         AND (f.state <> 'default' OR f.marked_unread
@@ -586,6 +591,7 @@ impl Db {
         community: CommunityId,
         actor: &nostr::PublicKey,
         retention_seconds: u32,
+        skip_agents_only_threads: bool,
         query: &Query,
     ) -> Result<Page> {
         if let Some(what) = invalid(query) {
@@ -625,8 +631,13 @@ impl Db {
             }
         );
         if first {
-            self.start_and_repair(community, &actor_bytes, named.as_ref())
-                .await?;
+            self.start_and_repair(
+                community,
+                &actor_bytes,
+                named.as_ref(),
+                skip_agents_only_threads,
+            )
+            .await?;
         }
 
         let mut conn = observability::acquire_writer(
@@ -699,7 +710,7 @@ impl Db {
             since,
         };
         let conversations = conversations_sql();
-        let threads = threads_sql();
+        let threads = threads_sql(skip_agents_only_threads);
         // The rows each group is restricted to; `None` is the whole group.
         let (channels, roots) = match (&changed, &named) {
             (Some(changed), _) => (
@@ -819,16 +830,20 @@ impl Db {
         community: CommunityId,
         actor: &[u8; 32],
         named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+        skip_agents_only_threads: bool,
     ) -> Result<()> {
         self.start_account(community, actor).await?;
         let started = std::time::Instant::now();
-        let (wanting, stopped) = self.find_wanting(community, actor, named).await;
+        let (wanting, stopped) = self
+            .find_wanting(community, actor, named, skip_agents_only_threads)
+            .await;
         let outcome = stopped.as_ref().map_or(Freshness::Checked, Freshness::of);
         metrics::histogram!("buzz_db_activity_freshness_check_seconds", "outcome" => outcome.label())
             .record(started.elapsed().as_secs_f64());
         // What the check found before it stopped is rebuilt either way.
         if !wanting.is_empty() {
-            self.repair_activity(community, &wanting).await;
+            self.repair_activity(community, &wanting, skip_agents_only_threads)
+                .await;
         }
         match stopped {
             Some(error) if !outcome.serves_stored() => return Err(error),
@@ -848,6 +863,7 @@ impl Db {
         community: CommunityId,
         actor: &[u8; 32],
         named: Option<&(Vec<Uuid>, Vec<Vec<u8>>)>,
+        skip_agents_only_threads: bool,
     ) -> (fill::Wanting, Option<DbError>) {
         let mut wanting = fill::Wanting::default();
         let stopped = async {
@@ -870,7 +886,9 @@ impl Db {
             #[cfg(test)]
             super::test_hooks::before(super::test_hooks::Query::Threads, community, &mut tx)
                 .await?;
-            wanting.threads = fill::wanting_threads(&mut tx, community, actor, roots).await?;
+            wanting.threads =
+                fill::wanting_threads(&mut tx, community, actor, roots, skip_agents_only_threads)
+                    .await?;
             Ok::<_, DbError>(())
         }
         .await

@@ -722,7 +722,11 @@ async fn cmd_republish_members() -> Result<i32> {
 async fn cmd_warm_activity() -> Result<i32> {
     let db = connect_db().await?;
     let tenant = resolve_admin_tenant(&db).await?;
-    let warmed = db.warm_activity(tenant.community()).await?;
+    let skip_agents_only_threads =
+        std::env::var("BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED").as_deref() == Ok("true");
+    let warmed = db
+        .warm_activity(tenant.community(), skip_agents_only_threads)
+        .await?;
     println!(
         "rebuilt {} conversation rows and {} thread rows",
         warmed.channels, warmed.threads

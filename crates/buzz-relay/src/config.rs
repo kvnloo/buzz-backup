@@ -210,6 +210,10 @@ pub struct Config {
     /// code has no reader check for it. So it is set only after the whole
     /// fleet runs this code, and unset before a rollback. Dark by default.
     pub buzz_v1_read_state_signal_enabled: bool,
+    /// Ignore agents-only replies (`["audience","agents"]`) for `/buzz/v1`
+    /// thread unread state and previews. Needs `buzz_v1_enabled` too; off by
+    /// default.
+    pub buzz_v1_skip_agents_only_threads_enabled: bool,
     /// Opt-in NIP-CL compact membership projection; dark by default.
     pub membership_snapshot_enabled: bool,
     /// Opt-in NIP-CL public memberships, independent of self discovery.
@@ -1096,6 +1100,10 @@ impl Config {
             && env
                 .get(&settings::V1_READ_STATE_SIGNAL_ENABLED)
                 .map_err(get)?;
+        let buzz_v1_skip_agents_only_threads_enabled = buzz_v1_enabled
+            && env
+                .get(&settings::V1_SKIP_AGENTS_ONLY_THREADS_ENABLED)
+                .map_err(get)?;
         // Read only when enabled: a disabled relay ignores every v1 setting.
         let buzz_v1_retention_seconds =
             match env.get(&settings::V1_RETENTION_SECONDS).map_err(get)? {
@@ -1145,6 +1153,7 @@ impl Config {
             require_auth_token,
             buzz_v1_enabled,
             buzz_v1_read_state_signal_enabled,
+            buzz_v1_skip_agents_only_threads_enabled,
             membership_snapshot_enabled: env
                 .get(&settings::MEMBERSHIP_SNAPSHOT_ENABLED)
                 .map_err(get)?,
@@ -2287,6 +2296,32 @@ mod tests {
             set_or_remove(KEYS[0], v1);
             set_or_remove(KEYS[1], signal);
             Config::from_env().map(|config| config.buzz_v1_read_state_signal_enabled)
+        });
+        for (key, value) in KEYS.into_iter().zip(previous) {
+            set_or_remove(key, value);
+        }
+        let enabled = enabled.map(|result| result.expect("config parses"));
+        assert_eq!(enabled, [false, false, false, true]);
+    }
+
+    #[test]
+    fn skip_agents_only_threads_needs_v1_and_its_own_flag() {
+        let _guards = env_guards();
+        const KEYS: [&str; 2] = [
+            "BUZZ_V1_ENABLED",
+            "BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED",
+        ];
+        let previous = KEYS.map(std::env::var_os);
+        let cases = [
+            (None, None),
+            (Some("true"), None),
+            (None, Some("true")),
+            (Some("true"), Some("true")),
+        ];
+        let enabled = cases.map(|(v1, skip): (Option<&str>, Option<&str>)| {
+            set_or_remove(KEYS[0], v1);
+            set_or_remove(KEYS[1], skip);
+            Config::from_env().map(|config| config.buzz_v1_skip_agents_only_threads_enabled)
         });
         for (key, value) in KEYS.into_iter().zip(previous) {
             set_or_remove(key, value);

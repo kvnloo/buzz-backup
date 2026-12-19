@@ -490,7 +490,7 @@ async fn activity_rebuild_after_import_preserves_newer_live_head() {
 
     // Run activity rebuild (`warm_activity`) and verify the newer live post
     // stays the channel head (not the older imported message).
-    f.db.warm_activity(f.community)
+    f.db.warm_activity(f.community, false)
         .await
         .expect("warm_activity rebuild");
 

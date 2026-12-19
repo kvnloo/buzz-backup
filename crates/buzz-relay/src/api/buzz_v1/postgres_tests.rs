@@ -1214,6 +1214,15 @@ impl Accessory {
 
     /// As [`Self::new`], with the read-state signal turned `signal`.
     async fn with_signal(signal: bool) -> Self {
+        Self::with_options(signal, false).await
+    }
+
+    /// As [`Self::new`], with `buzz_v1_skip_agents_only_threads_enabled` set.
+    async fn with_skip_agents_only_threads(skip: bool) -> Self {
+        Self::with_options(false, skip).await
+    }
+
+    async fn with_options(signal: bool, skip_agents_only_threads: bool) -> Self {
         let fixture = crate::api::bridge::postgres_tests::bridge_handler_test_state()
             .await
             .unwrap();
@@ -1221,7 +1230,9 @@ impl Accessory {
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = true;
         config.buzz_v1_read_state_signal_enabled = signal;
+        config.buzz_v1_skip_agents_only_threads_enabled = skip_agents_only_threads;
         buzz_db::activity::set_writer_enabled(true);
+        buzz_db::activity::set_skip_agents_only_threads(skip_agents_only_threads);
         let state = Arc::new(state);
         let host = format!("bff-message-{}.local", uuid::Uuid::new_v4());
         let community = state
@@ -1790,4 +1801,115 @@ async fn accessory_legacy_mention_read_and_retry() {
         ));
     }
     assert_eq!(attempts, vec![(json!([{"status":"applied"}]), true, 0); 2]);
+}
+
+/// End-to-end HTTP test for `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`:
+/// - Off: an agents-only reply becomes the thread's preview and marks it unread.
+/// - On: agents-only replies (including from the reader's own agent) never
+///   become the thread's preview or mark it unread; a person's reply after them
+///   still does; and a thread already marked unread stays unread.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn accessory_skip_agents_only_threads_end_to_end() {
+    struct ResetSkip;
+    impl Drop for ResetSkip {
+        fn drop(&mut self) {
+            buzz_db::activity::set_skip_agents_only_threads(false);
+        }
+    }
+    let _reset = ResetSkip;
+
+    let f = Accessory::with_skip_agents_only_threads(true).await;
+    start_before_everything(&f.state, f.community, &f.actor).await;
+    f.join(&f.other).await;
+    let own_agent = Keys::generate();
+    f.join(&own_agent).await;
+
+    let h = Tag::parse(["h", &f.channel.to_string()]).unwrap();
+    let root = EventBuilder::new(Kind::Custom(9), "question")
+        .tag(h.clone())
+        .sign_with_keys(&f.actor)
+        .unwrap();
+    f.publish(&root, &f.actor).await;
+
+    let make_reply = |author: &Keys, text: &str, quiet: bool, extra: Vec<Tag>| {
+        let mut builder = EventBuilder::new(Kind::Custom(9), text)
+            .tag(h.clone())
+            .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap());
+        if quiet {
+            builder = builder.tag(Tag::parse(["audience", "agents"]).unwrap());
+        }
+        for tag in extra {
+            builder = builder.tag(tag);
+        }
+        builder.sign_with_keys(author).unwrap()
+    };
+
+    // Only agents replied → thread is not listed and totals.thread is 0.
+    let quiet1 = make_reply(&f.other, "agent step 1", true, vec![]);
+    f.publish(&quiet1, &f.other).await;
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(page["rows"], json!([]), "{page}");
+    assert_eq!(page["totals"]["thread"], 0, "{page}");
+
+    // A person replies after → thread is listed, unread, previews person.
+    let person1 = make_reply(&f.other, "person answer", false, vec![]);
+    f.publish(&person1, &f.other).await;
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+    assert_eq!(page["rows"][0]["unread"], true, "{page}");
+    assert_eq!(
+        page["rows"][0]["preview"]["text"], "person answer",
+        "{page}"
+    );
+    assert_eq!(page["totals"]["thread"], 1, "{page}");
+
+    // Mark read through person1.
+    let target = json!({ "channel_id": f.channel, "root_id": root.id.to_hex() });
+    let mark = json!({
+        "type": "mark_through",
+        "target": target,
+        "message_id": person1.id.to_hex(),
+    });
+    let res = f.write(json!([mark])).await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
+    assert_eq!(res["rows"][0]["unread"], false, "{res}");
+
+    // Reader's own agent posts agents-only (with NIP-OA auth tag) → stays read,
+    // preview stays person1.
+    let auth_tag = Tag::parse(["auth", &f.actor.public_key().to_hex(), "", "owner"]).unwrap();
+    let own_quiet = make_reply(&own_agent, "own agent quiet", true, vec![auth_tag.clone()]);
+    f.publish(&own_quiet, &own_agent).await;
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(page["rows"][0]["unread"], false, "{page}");
+    assert_eq!(
+        page["rows"][0]["preview"]["text"], "person answer",
+        "{page}"
+    );
+    assert_eq!(page["totals"]["thread"], 0, "{page}");
+
+    // Flag thread manually unread, then another agents-only reply arrives →
+    // stays unread and keeps person1 preview.
+    let flag = json!({ "type": "mark_unread", "target": target });
+    let res = f.write(json!([flag])).await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
+    assert_eq!(res["rows"][0]["unread"], true, "{res}");
+    let quiet2 = make_reply(&f.other, "agent step 2", true, vec![]);
+    f.publish(&quiet2, &f.other).await;
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(page["rows"][0]["unread"], true, "{page}");
+    assert_eq!(
+        page["rows"][0]["preview"]["text"], "person answer",
+        "{page}"
+    );
+
+    // Reader's own agent posts ordinary reply → becomes preview and unread.
+    let own_real = make_reply(&own_agent, "own agent report", false, vec![auth_tag]);
+    f.publish(&own_real, &own_agent).await;
+    let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
+    assert_eq!(page["rows"][0]["unread"], true, "{page}");
+    assert_eq!(
+        page["rows"][0]["preview"]["text"], "own agent report",
+        "{page}"
+    );
 }

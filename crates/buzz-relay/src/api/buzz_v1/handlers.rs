@@ -280,6 +280,7 @@ async fn read(
             principal.tenant.community(),
             &principal.actor,
             state.config.buzz_v1_retention_seconds,
+            state.config.buzz_v1_skip_agents_only_threads_enabled,
             query,
         )
         .await
