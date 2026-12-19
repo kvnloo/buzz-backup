@@ -981,10 +981,10 @@ async fn distrust(pool: sqlx::PgPool, community: CommunityId, rows: Distrust) ->
     .await?;
     if !roots.is_empty() {
         let sql = if skip_agents_only_threads() {
-            "UPDATE thread_heads SET seen_at = NULL, filtered_verified_at = NULL, \
+            "UPDATE thread_heads SET seen_at = NULL, filtered_verified_id = NULL, \
                 updated_at = clock_timestamp() \
              WHERE community_id = $1 AND root_id = ANY($2) \
-                AND (seen_at IS NOT NULL OR filtered_verified_at IS NOT NULL)"
+                AND (seen_at IS NOT NULL OR filtered_verified_id IS NOT NULL)"
         } else {
             "UPDATE thread_heads SET seen_at = NULL, updated_at = clock_timestamp() \
              WHERE community_id = $1 AND root_id = ANY($2) AND seen_at IS NOT NULL"
@@ -1117,51 +1117,67 @@ pub(super) fn channel_merge_sql(seen_new: &str, seen_first: &str) -> String {
     )
 }
 
+const THREAD_ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
+    > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
+    OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
+
 /// The same for a thread row (default mode, byte-identical to `main`).
+/// Every assignment is spelled out, not generated, so the event-floor source
+/// policy can read the `SET` list and see that it never touches `events`.
 pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
-    const ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
-        > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
-        OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
     let (seen, seen_changed) = seen_sql(seen_new, seen_first);
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
             seen_at = {seen}, \
-            activity_at = CASE WHEN {ACTIVITY} \
+            activity_at = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_at ELSE h.activity_at END, \
-            activity_id = CASE WHEN {ACTIVITY} \
+            activity_id = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_id ELSE h.activity_id END, \
-            activity_created_at = CASE WHEN {ACTIVITY} \
+            activity_created_at = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_created_at ELSE h.activity_created_at END, \
-            activity_pubkey = CASE WHEN {ACTIVITY} \
+            activity_pubkey = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_pubkey ELSE h.activity_pubkey END, \
-            activity_text = CASE WHEN {ACTIVITY} \
+            activity_text = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
-            updated_at = CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END \
-         WHERE {seen_changed} OR {ACTIVITY}"
+            updated_at = CASE WHEN {THREAD_ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END \
+         WHERE {seen_changed} OR {THREAD_ACTIVITY}"
     )
 }
 
 /// Thread merge for `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Leaves
-/// `seen_at` NULL so turning the setting back off restores `main`'s behavior
-/// on the next read or `warm-activity`. `staged_deleted = None` is used by
-/// `fill_threads` (stamps `filtered_verified_at = clock_timestamp()`); `Some`
-/// is used by `apply_one` (keeps `h.filtered_verified_at` unless a staged
-/// reply was deleted before flush, in which case it clears `filtered_verified_at`
-/// and bumps `updated_at` so the next read recovers any earlier live reply).
+/// `seen_at` NULL so turning the setting back off lets `main`'s reads (within
+/// the probe cap) and `warm-activity` repair rows written while on.
+/// `filtered_verified_id` binds verification to the exact `activity_id` (or
+/// `''::bytea` when `activity_id IS NULL`) while `seen_at IS NULL`, so any
+/// off-mode write (`apply_one` or `fill_threads`, including unmodified `main`)
+/// invalidates it. `staged_deleted = None` is used by `fill_threads` (stamps
+/// the resulting head); `Some` is used by `apply_one` (preserves verification
+/// only if the existing row was already verified and the staged reply is live;
+/// clears it and bumps `updated_at` if a staged reply was deleted before flush).
+/// Every assignment is spelled out for the event-floor source policy.
 pub(super) fn filtered_thread_merge_sql(staged_deleted: Option<&str>) -> String {
-    const ACTIVITY: &str = "((EXCLUDED.activity_at, h.activity_id) \
-        > (COALESCE(h.activity_at, '-infinity'), EXCLUDED.activity_id) \
-        OR (EXCLUDED.activity_id IS NOT NULL AND h.activity_id IS NULL))";
+    const IS_VERIFIED: &str =
+        "(h.seen_at IS NULL AND h.filtered_verified_id = COALESCE(h.activity_id, ''::bytea))";
+    const UNVERIFIED: &str =
+        "h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)";
+    let next_id = format!(
+        "COALESCE(CASE WHEN {THREAD_ACTIVITY} THEN EXCLUDED.activity_id ELSE h.activity_id END, ''::bytea)"
+    );
     let (verified_expr, updated_expr, extra_where) = match staged_deleted {
         None => (
-            "clock_timestamp()".to_owned(),
-            format!("CASE WHEN {ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END"),
-            " OR h.filtered_verified_at IS NULL".to_owned(),
+            next_id,
+            format!("CASE WHEN {THREAD_ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END"),
+            format!(" OR {UNVERIFIED}"),
         ),
         Some(deleted) => (
-            format!("CASE WHEN {deleted} THEN NULL::timestamptz ELSE h.filtered_verified_at END"),
             format!(
-                "CASE WHEN {ACTIVITY} OR {deleted} THEN clock_timestamp() ELSE h.updated_at END"
+                "CASE WHEN {deleted} THEN NULL::bytea \
+                 WHEN {IS_VERIFIED} THEN {next_id} \
+                 ELSE NULL::bytea END"
+            ),
+            format!(
+                "CASE WHEN {THREAD_ACTIVITY} OR {deleted} \
+                 THEN clock_timestamp() ELSE h.updated_at END"
             ),
             format!(" OR ({deleted})"),
         ),
@@ -1169,19 +1185,19 @@ pub(super) fn filtered_thread_merge_sql(staged_deleted: Option<&str>) -> String 
     format!(
         "ON CONFLICT (community_id, root_id) DO UPDATE SET \
             seen_at = NULL::timestamptz, \
-            activity_at = CASE WHEN {ACTIVITY} \
+            activity_at = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_at ELSE h.activity_at END, \
-            activity_id = CASE WHEN {ACTIVITY} \
+            activity_id = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_id ELSE h.activity_id END, \
-            activity_created_at = CASE WHEN {ACTIVITY} \
+            activity_created_at = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_created_at ELSE h.activity_created_at END, \
-            activity_pubkey = CASE WHEN {ACTIVITY} \
+            activity_pubkey = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_pubkey ELSE h.activity_pubkey END, \
-            activity_text = CASE WHEN {ACTIVITY} \
+            activity_text = CASE WHEN {THREAD_ACTIVITY} \
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
-            filtered_verified_at = {verified_expr}, \
+            filtered_verified_id = {verified_expr}, \
             updated_at = {updated_expr} \
-         WHERE h.seen_at IS NOT NULL OR {ACTIVITY}{extra_where}"
+         WHERE h.seen_at IS NOT NULL OR {THREAD_ACTIVITY}{extra_where}"
     )
 }
 
@@ -1276,65 +1292,49 @@ async fn apply_one(
     let skip_quiet_thread = skip_agents_only_threads();
     for (root, thread) in &staged.threads {
         // The newest reply only while it is still live, as for a head.
-        let newest = thread.newest.as_ref();
-        if skip_quiet_thread {
-            // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
-            let sql = format!(
-                "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
-                    activity_id, activity_created_at, activity_pubkey, activity_text, \
-                    seen_at, filtered_verified_at, updated_at) \
-                 SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
-                    NULL, NULL, clock_timestamp() \
-                 FROM (SELECT) one \
-                 LEFT JOIN LATERAL ( \
-                    SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
-                        $7::bytea AS pubkey, $8::text AS text \
-                    FROM events {REPLY_LIVE} \
-                 ) live ON true {merge}",
-                merge = filtered_thread_merge_sql(Some(
+        let (extra_col, extra_val, merge) = if skip_quiet_thread {
+            (
+                ", filtered_verified_id",
+                ", NULL",
+                filtered_thread_merge_sql(Some(
                     "($5::bytea IS NOT NULL AND EXCLUDED.activity_id IS NULL)",
                 )),
-            );
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(community.as_uuid())
-                .bind(root.as_slice())
-                .bind(channel)
-                .bind(newest.map(|m| m.received_at))
-                .bind(newest.map(|m| m.id.to_vec()))
-                .bind(newest.map(|m| m.created_at))
-                .bind(newest.map(|m| m.pubkey.to_vec()))
-                .bind(newest.map(|m| m.text.as_str()))
-                .execute(&mut *conn)
-                .await?;
+            )
         } else {
-            // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
-            let sql = format!(
-                "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
-                    activity_id, activity_created_at, activity_pubkey, activity_text, \
-                    seen_at, updated_at) \
-                 SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
-                    NULL, clock_timestamp() \
-                 FROM (SELECT) one \
-                 LEFT JOIN LATERAL ( \
-                    SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
-                        $7::bytea AS pubkey, $8::text AS text \
-                    FROM events {REPLY_LIVE} \
-                 ) live ON true {merge}",
-                merge = thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
-            );
-            sqlx::query(sqlx::AssertSqlSafe(sql))
-                .bind(community.as_uuid())
-                .bind(root.as_slice())
-                .bind(channel)
-                .bind(newest.map(|m| m.received_at))
-                .bind(newest.map(|m| m.id.to_vec()))
-                .bind(newest.map(|m| m.created_at))
-                .bind(newest.map(|m| m.pubkey.to_vec()))
-                .bind(newest.map(|m| m.text.as_str()))
-                .bind(thread.seen)
-                .execute(&mut *conn)
-                .await?;
+            (
+                "",
+                "",
+                thread_merge_sql(&not_future("$9::timestamptz"), "NULL::timestamptz"),
+            )
+        };
+        // scope-lint: manual: inserts community_id $1; REPLY_LIVE binds community_id = $1; upsert on (community_id, root_id)
+        let sql = format!(
+            "INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at, \
+                activity_id, activity_created_at, activity_pubkey, activity_text, \
+                seen_at{extra_col}, updated_at) \
+             SELECT $1, $2, $3, live.at, live.id, live.created_at, live.pubkey, live.text, \
+                NULL{extra_val}, clock_timestamp() \
+             FROM (SELECT) one \
+             LEFT JOIN LATERAL ( \
+                SELECT $4::timestamptz AS at, $5::bytea AS id, $6::timestamptz AS created_at, \
+                    $7::bytea AS pubkey, $8::text AS text \
+                FROM events {REPLY_LIVE} \
+             ) live ON true {merge}",
+        );
+        let newest = thread.newest.as_ref();
+        let mut query = sqlx::query(sqlx::AssertSqlSafe(sql))
+            .bind(community.as_uuid())
+            .bind(root.as_slice())
+            .bind(channel)
+            .bind(newest.map(|m| m.received_at))
+            .bind(newest.map(|m| m.id.to_vec()))
+            .bind(newest.map(|m| m.created_at))
+            .bind(newest.map(|m| m.pubkey.to_vec()))
+            .bind(newest.map(|m| m.text.as_str()));
+        if !skip_quiet_thread {
+            query = query.bind(thread.seen);
         }
+        query.execute(&mut *conn).await?;
     }
     if staged.distrust {
         sqlx::query(

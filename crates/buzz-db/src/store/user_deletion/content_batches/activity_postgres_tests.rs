@@ -254,3 +254,93 @@ async fn account_deletion_check_refuses_either_late_preview() {
         .expect("clear the late row");
     }
 }
+
+/// Scrubbing a reply that retains thread ancestry sets `attention_received_at =
+/// '-infinity'` (leaving `idx_thread_metadata_attention_received`), and erasing
+/// a cached thread head clears `filtered_verified_id`.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn account_deletion_scrub_unindexes_retained_thread_metadata() {
+    let (db, community, channel, alice, bob) = setup().await;
+    activity::set_writer_enabled(true);
+    let root = message(&db, community, channel, &bob, "bob root", None).await;
+    let alice_reply = message(
+        &db,
+        community,
+        channel,
+        &alice,
+        "alice reply",
+        Some((&root, &root, 1)),
+    )
+    .await;
+    let bob_child = message(
+        &db,
+        community,
+        channel,
+        &bob,
+        "bob child",
+        Some((&root, &alice_reply, 2)),
+    )
+    .await;
+    let root2 = message(&db, community, channel, &bob, "bob root 2", None).await;
+    let alice_head = message(
+        &db,
+        community,
+        channel,
+        &alice,
+        "alice head",
+        Some((&root2, &root2, 1)),
+    )
+    .await;
+    activity::flush().await;
+    sqlx::query("UPDATE thread_heads SET filtered_verified_id = $3 WHERE community_id = $1 AND root_id = $2")
+        .bind(community.as_uuid())
+        .bind(root2.id.as_bytes().as_slice())
+        .bind(alice_head.id.as_bytes().as_slice())
+        .execute(db.pool())
+        .await
+        .expect("stamp filtered_verified_id");
+    let indexed = |ev: &nostr::Event| {
+        let pool = db.pool().clone();
+        let id = ev.id.as_bytes().to_vec();
+        async move {
+            sqlx::query_scalar::<_, bool>(
+                "SELECT attention_received_at > '-infinity'::timestamptz FROM thread_metadata \
+                 WHERE community_id = $1 AND event_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("indexed")
+        }
+    };
+    assert!(indexed(&alice_reply).await && indexed(&bob_child).await);
+
+    db.user_deletion_store()
+        .run_message_batches(
+            &options(community, &alice),
+            ExecutionMode::Delete,
+            None,
+            &mut Vec::new(),
+        )
+        .await
+        .expect("delete/scrub alice");
+    assert!(
+        !indexed(&alice_reply).await,
+        "scrubbed reply must leave partial index"
+    );
+    assert!(
+        indexed(&bob_child).await,
+        "other user's child stays indexed"
+    );
+    let verified: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(community.as_uuid())
+    .bind(root2.id.as_bytes().as_slice())
+    .fetch_one(db.pool())
+    .await
+    .expect("filtered_verified_id");
+    assert!(verified.is_none());
+}
