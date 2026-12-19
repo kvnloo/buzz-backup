@@ -2333,6 +2333,12 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
             )
             .await?;
             let broadcast_val: bool = meta.broadcast;
+            let attention_received_at = (meta.depth >= 1
+                && meta.root_event_id.is_some()
+                && crate::store::personal_read::ELIGIBLE_KINDS
+                    .contains(&(u32::from(event.kind.as_u16()) as i32))
+                && buzz_core::attention::earns_attention(event))
+            .then_some(received_at);
 
             let tm_result = sqlx::query(
                 r#"
@@ -2340,8 +2346,8 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
                     (community_id, event_created_at, event_id, channel_id,
                      parent_event_id, parent_event_created_at,
                      root_event_id, root_event_created_at,
-                     depth, broadcast)
-                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10)
+                     depth, broadcast, attention_received_at)
+                VALUES ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, COALESCE($11, '-infinity'::timestamptz))
                 ON CONFLICT DO NOTHING
                 "#,
             )
@@ -2355,6 +2361,7 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
             .bind(meta.root_event_created_at)
             .bind(meta.depth)
             .bind(broadcast_val)
+            .bind(attention_received_at)
             .execute(tx.conn())
             .await?;
 

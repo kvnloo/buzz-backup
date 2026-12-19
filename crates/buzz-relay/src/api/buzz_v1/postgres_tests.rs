@@ -1804,10 +1804,13 @@ async fn accessory_legacy_mention_read_and_retry() {
 }
 
 /// End-to-end HTTP test for `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`:
-/// - Off: an agents-only reply becomes the thread's preview and marks it unread.
-/// - On: agents-only replies (including from the reader's own agent) never
-///   become the thread's preview or mark it unread; a person's reply after them
-///   still does; and a thread already marked unread stays unread.
+/// - Off: on a followed thread, an agents-only reply lists the thread, becomes
+///   its preview, and marks it unread.
+/// - On: on a followed thread, agents-only replies (including from the reader's
+///   own agent via NIP-OA) leave it unlisted or read without moving its
+///   preview; a manual unread flag stays set across quiet replies; and after
+///   clearing manual unread, an ordinary reply from the reader's own agent
+///   independently transitions `unread` from false to true.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn accessory_skip_agents_only_threads_end_to_end() {
@@ -1819,6 +1822,42 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     }
     let _reset = ResetSkip;
 
+    // 1. Flag OFF baseline on a followed thread: agents-only reply lists and unreads it.
+    {
+        let off = Accessory::with_skip_agents_only_threads(false).await;
+        start_before_everything(&off.state, off.community, &off.actor).await;
+        off.join(&off.other).await;
+        let h = Tag::parse(["h", &off.channel.to_string()]).unwrap();
+        let root = EventBuilder::new(Kind::Custom(9), "off question")
+            .tag(h.clone())
+            .sign_with_keys(&off.actor)
+            .unwrap();
+        off.publish(&root, &off.actor).await;
+        let target = json!({ "channel_id": off.channel, "root_id": root.id.to_hex() });
+        let res = off
+            .write(json!([{"type": "set_follow", "target": target, "follow": "followed"}]))
+            .await;
+        assert_eq!(res["outcomes"], json!([{"status": "applied"}]), "{res}");
+
+        let quiet = EventBuilder::new(Kind::Custom(9), "agent step off")
+            .tag(h)
+            .tag(Tag::parse(["e", &root.id.to_hex(), "", "reply"]).unwrap())
+            .tag(Tag::parse(["audience", "agents"]).unwrap())
+            .sign_with_keys(&off.other)
+            .unwrap();
+        off.publish(&quiet, &off.other).await;
+
+        let page = off.get("/buzz/v1/me/activity?kinds=thread").await;
+        assert_eq!(page["rows"].as_array().unwrap().len(), 1, "{page}");
+        assert_eq!(page["rows"][0]["unread"], true, "{page}");
+        assert_eq!(
+            page["rows"][0]["preview"]["text"], "agent step off",
+            "{page}"
+        );
+        assert_eq!(page["totals"]["thread"], 1, "{page}");
+    }
+
+    // 2. Flag ON on a followed thread.
     let f = Accessory::with_skip_agents_only_threads(true).await;
     start_before_everything(&f.state, f.community, &f.actor).await;
     f.join(&f.other).await;
@@ -1831,6 +1870,11 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
         .sign_with_keys(&f.actor)
         .unwrap();
     f.publish(&root, &f.actor).await;
+    let target = json!({ "channel_id": f.channel, "root_id": root.id.to_hex() });
+    let res = f
+        .write(json!([{"type": "set_follow", "target": target, "follow": "followed"}]))
+        .await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]), "{res}");
 
     let make_reply = |author: &Keys, text: &str, quiet: bool, extra: Vec<Tag>| {
         let mut builder = EventBuilder::new(Kind::Custom(9), text)
@@ -1845,7 +1889,7 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
         builder.sign_with_keys(author).unwrap()
     };
 
-    // Only agents replied → thread is not listed and totals.thread is 0.
+    // Only agents replied on a followed thread → not listed and totals.thread is 0.
     let quiet1 = make_reply(&f.other, "agent step 1", true, vec![]);
     f.publish(&quiet1, &f.other).await;
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
@@ -1865,7 +1909,6 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     assert_eq!(page["totals"]["thread"], 1, "{page}");
 
     // Mark read through person1.
-    let target = json!({ "channel_id": f.channel, "root_id": root.id.to_hex() });
     let mark = json!({
         "type": "mark_through",
         "target": target,
@@ -1903,7 +1946,13 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
         "{page}"
     );
 
-    // Reader's own agent posts ordinary reply → becomes preview and unread.
+    // Clear manual unread first so the ordinary-reply transition is independent.
+    let res = f.write(json!([mark])).await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
+    assert_eq!(res["rows"][0]["unread"], false, "{res}");
+
+    // Reader's own agent posts ordinary reply → transitions unread false→true
+    // and updates preview.
     let own_real = make_reply(&own_agent, "own agent report", false, vec![auth_tag]);
     f.publish(&own_real, &own_agent).await;
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
@@ -1912,4 +1961,5 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
         page["rows"][0]["preview"]["text"], "own agent report",
         "{page}"
     );
+    assert_eq!(page["totals"]["thread"], 1, "{page}");
 }

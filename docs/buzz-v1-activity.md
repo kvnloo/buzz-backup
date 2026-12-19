@@ -642,7 +642,7 @@ relay and agree on every device.
 | Table | One row per | Holds |
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply (or newest reply that earns attention when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`) with its arrival, text and `verified_received_at` |
+| `thread_heads` | thread with a reply | newest reply (or newest reply that earns attention when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`) with its arrival, text and `filtered_verified_at` |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -776,18 +776,19 @@ These are accepted. Each is rare, and the counters above watch the first two.
   followed, muted or flagged unread has no recent engagement time (a follow's
   is the epoch) and is checked last. This is the same loss as the lost-write
   limits above.
-- The rebuild examines a conversation's newest 512 events and a thread's newest
-  512 replies. A conversation whose newest 512 events hold no top-level message
-  (a channel where everything since is reactions, edits or thread replies)
-  shows no preview until a new one arrives. When
-  `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set and a thread's newest
-  512 replies are all for agents only, a rebuild walks backward in 512-reply
-  chunks (up to 16 extra chunks, 8,704 replies total) so a real reply buried
-  behind a long run of agents-only replies is still found; past that bound, the
-  thread shows no preview until a new attention-earning reply arrives. On
-  steady-state reads, `thread_heads.verified_received_at` records the newest
-  reply arrival a fill scan has already verified, so quiet tails do not
-  re-check attention tags or rescan replies on subsequent list reads.
+- The rebuild examines a conversation's newest 512 events and, by default, a
+  thread's newest 512 replies. A conversation whose newest 512 events hold no
+  top-level message (a channel where everything since is reactions, edits or
+  thread replies) shows no preview until a new one arrives. When
+  `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set, thread repair and
+  freshness checks read `idx_thread_metadata_attention_received` directly by
+  arrival (`attention_received_at DESC, event_id ASC`), falling back to
+  pre-migration rows (`attention_received_at IS NULL`) only when no indexed
+  live attention-earning reply exists. Quiet agents-only tails of any length
+  scan zero replies on steady-state list reads and never bury an earlier
+  attention-earning reply. `thread_heads.filtered_verified_at` records that a
+  row has been verified in filtered mode; any unverified row is repaired on
+  read regardless of engagement rank.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -805,7 +806,7 @@ These are accepted. Each is rare, and the counters above watch the first two.
   deadlines and an eight-second request deadline bound the work.
 
 Apply every migration this build ships (or the equivalent desired schema),
-including 20261209170110 and 20261219190814. They include search's 0125 and 0126, described in
+including 20261209170110, 20261219220000 and 20261219220100. They include search's 0125 and 0126, described in
 [the search deployment guide](opensearch-search-deployment.md). 0123 adds two nullable columns,
 `event_mentions.read_at` and `personal_read_accounts.carry_closed_at`, with no
 default and no index. 0118 creates `channel_heads` and `thread_heads` empty,
@@ -822,15 +823,21 @@ default, no CHECK and no index; only "mark unread from here" writes them, with
 the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
-position is never returned. 20261219190814 adds one nullable column,
-`thread_heads.verified_received_at`, with no default, no CHECK and no index;
-only relays with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` read or write
-it. Apply 20261219190814 before enabling
-`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning that setting on
-repairs existing `thread_heads` rows whose cached preview was agents-only on
-read (or ahead of time with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true
-buzz-admin warm-activity`); turning it back off restores main's behavior on the
-next read without losing data.
+position is never returned. 20261219220000 adds two nullable columns with no
+default and no CHECK: `thread_heads.filtered_verified_at` and
+`thread_metadata.attention_received_at`. 20261219220100 builds the partial
+index `idx_thread_metadata_attention_received` (`WHERE attention_received_at >
+'-infinity'::timestamptz`), which starts empty on existing rows and indexes
+only eligible attention-earning replies. Deploy this release (with
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=false`) across every relay before
+enabling `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning that setting
+on repairs existing `thread_heads` rows whose cached preview was agents-only on
+read regardless of engagement rank (or ahead of time for the last 30 days with
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true buzz-admin warm-activity`);
+filtered writes leave `thread_heads.seen_at` NULL so turning the setting back
+off restores main's behavior on the next read or `warm-activity` without losing
+data (for threads past engagement rank 512 and older than 30 days that were
+rebuilt while on, run a named read or `warm-activity` / reset if needed).
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.

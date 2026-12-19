@@ -3704,11 +3704,31 @@ impl Drop for SkipAgentsOnlyGuard {
     }
 }
 
+async fn soft_delete_event(f: &Fixture, event: &Event) {
+    let ts = DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp");
+    sqlx::query(
+        "UPDATE events SET deleted_at = now() \
+         WHERE community_id = $1 AND created_at = $2 AND id = $3",
+    )
+    .bind(f.community.as_uuid())
+    .bind(ts)
+    .bind(event.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("soft delete event");
+}
+
+async fn store_quiet(f: &Fixture, author: &Keys, root: &Event, text: &str, offset: u64) -> Event {
+    let tag = Tag::parse(["audience", "agents"]).expect("tag");
+    let ev = f.event(author, 9, text, offset, vec![tag]);
+    f.store(&ev, f.channel, Some((root, false))).await;
+    ev
+}
+
 /// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`:
-/// - Off: an agents-only reply still previews and marks a thread unread.
-/// - On: covers only agents replied; a person, then agents; agents, then a
-///   person; a reply from yourself; the reader's own agent; and a thread
-///   already marked unread.
+/// - Off: agents-only reply still previews and marks a thread unread.
+/// - On: only agents; agents→person; person→agents (read & unread); self;
+///   reader's own agent (NIP-OA); and manual unread flag.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_core_cases() {
@@ -3716,93 +3736,57 @@ async fn activity_skip_agents_only_threads_core_cases() {
     f.list().await;
     let agents = || Tag::parse(["audience", "agents"]).expect("tag");
 
-    // Setting OFF: nothing changes — an agents-only reply still previews and
-    // marks the thread unread.
+    // Setting OFF: agents-only reply still previews and marks unread.
     let off_root = f.post(&f.me, "off root", 1).await;
     let off_person = f.reply(&f.other, &off_root, "off person", 2).await;
     f.mark_through(Some(&off_root), &off_person).await;
-    assert!(!f.row(&off_root.id.to_hex()).await.unread);
-    let off_quiet = f.event(&f.other, 9, "off quiet", 3, vec![agents()]);
-    f.store(&off_quiet, f.channel, Some((&off_root, false)))
-        .await;
+    let off_quiet = store_quiet(&f, &f.other, &off_root, "off quiet", 3).await;
     let row = f.row(&off_root.id.to_hex()).await;
-    assert!(row.unread, "setting off must keep main unread behavior");
-    assert_eq!(preview_text(&row), Some("off quiet"));
+    assert!(row.unread && preview_text(&row) == Some("off quiet"));
 
-    // Turn the setting ON for all remaining cases.
     let _guard = SkipAgentsOnlyGuard::enable();
-    // Clean up the setting-off thread so totals stay exact.
     f.mark_through(Some(&off_root), &off_quiet).await;
 
-    // 1. Only agents replied (even when the reader explicitly followed the
-    //    thread): never unread and never previews the agents-only reply.
+    // 1. Only agents replied on a followed thread → unlisted, totals.thread = 0.
     let only_agents = f.post(&f.me, "only agents root", 10).await;
     f.follow(&only_agents, Follow::Followed).await;
-    let q1 = f.event(&f.other, 9, "agent chatter 1", 11, vec![agents()]);
-    f.store(&q1, f.channel, Some((&only_agents, false))).await;
+    store_quiet(&f, &f.other, &only_agents, "agent chatter 1", 11).await;
     let page = f.list().await;
-    assert!(
-        !page.rows.iter().any(|r| r.id == only_agents.id.to_hex()),
-        "thread with only agents-only replies must not be listed"
-    );
+    assert!(!page.rows.iter().any(|r| r.id == only_agents.id.to_hex()));
     assert_eq!(page.totals.expect("totals").thread, 0);
 
-    // 2. Agents, then a person: once a person replies after the agents-only
-    //    reply, the thread becomes listed, unread, and previews the person.
+    // 2. Agents then person → listed, unread, previews person.
     let p_after = f.reply(&f.other, &only_agents, "human follow-up", 12).await;
     let row = f.row(&only_agents.id.to_hex()).await;
-    assert!(row.unread);
-    assert_eq!(preview_text(&row), Some("human follow-up"));
+    assert!(row.unread && preview_text(&row) == Some("human follow-up"));
     assert_eq!(row.preview.as_ref().unwrap().id, p_after.id.to_hex());
     f.mark_through(Some(&only_agents), &p_after).await;
 
-    // 3. A person, then agents:
-    //    3a. Already read before agents reply → stays read, preview stays person.
-    let q_after_read = f.event(&f.other, 9, "quiet after read", 13, vec![agents()]);
-    f.store(&q_after_read, f.channel, Some((&only_agents, false)))
-        .await;
+    // 3a. Person (read) then agents → stays read, keeps preview.
+    store_quiet(&f, &f.other, &only_agents, "quiet after read", 13).await;
     let row = f.row(&only_agents.id.to_hex()).await;
-    assert!(
-        !row.unread,
-        "agents-only reply must not mark read thread unread"
-    );
-    assert_eq!(preview_text(&row), Some("human follow-up"));
+    assert!(!row.unread && preview_text(&row) == Some("human follow-up"));
     assert_eq!(f.list().await.totals.expect("totals").thread, 0);
 
-    //    3b. Unread before agents reply → stays unread, preview stays person.
+    // 3b. Person (unread) then agents → stays unread, keeps preview.
     let unread_root = f.post(&f.me, "person then agents unread", 20).await;
     let p_unread = f.reply(&f.other, &unread_root, "real unread", 21).await;
-    let q_after_unread = f.event(&f.other, 9, "quiet after unread", 22, vec![agents()]);
-    f.store(&q_after_unread, f.channel, Some((&unread_root, false)))
-        .await;
+    store_quiet(&f, &f.other, &unread_root, "quiet after unread", 22).await;
     let row = f.row(&unread_root.id.to_hex()).await;
-    assert!(row.unread);
-    assert_eq!(preview_text(&row), Some("real unread"));
+    assert!(row.unread && preview_text(&row) == Some("real unread"));
     assert_eq!(row.preview.as_ref().unwrap().id, p_unread.id.to_hex());
 
-    // 4. A reply from yourself:
-    //    4a. Your own agents-only reply does not become preview, and moves your
-    //        read position past the earlier unread reply (making it read).
-    let my_quiet = f.event(&f.me, 9, "my own quiet reply", 23, vec![agents()]);
-    f.store(&my_quiet, f.channel, Some((&unread_root, false)))
-        .await;
+    // 4. Self replies: own agents-only advances read position without previewing;
+    //    own ordinary reply becomes preview and stays read.
+    store_quiet(&f, &f.me, &unread_root, "my own quiet reply", 23).await;
     let row = f.row(&unread_root.id.to_hex()).await;
-    assert!(!row.unread, "my own reply advances my read position");
-    assert_eq!(
-        preview_text(&row),
-        Some("real unread"),
-        "my own agents-only reply must not become the preview"
-    );
-
-    //    4b. Your own ordinary reply becomes preview and leaves thread read.
+    assert!(!row.unread && preview_text(&row) == Some("real unread"));
     let my_reply = f.reply(&f.me, &unread_root, "my real reply", 24).await;
     let row = f.row(&unread_root.id.to_hex()).await;
-    assert!(!row.unread);
-    assert_eq!(preview_text(&row), Some("my real reply"));
+    assert!(!row.unread && preview_text(&row) == Some("my real reply"));
     assert_eq!(row.preview.as_ref().unwrap().id, my_reply.id.to_hex());
 
-    // 5. The reader's own agent (distinct pubkey carrying NIP-OA `auth` tag
-    //    naming `f.me`):
+    // 5. Reader's own agent (NIP-OA auth tag): quiet keeps read; ordinary unreads.
     let my_agent = Keys::generate();
     sqlx::query(
         "INSERT INTO channel_members (community_id, channel_id, pubkey) \
@@ -3819,45 +3803,25 @@ async fn activity_skip_agents_only_threads_core_cases() {
     let agent_root = f.post(&f.me, "my agent thread", 30).await;
     let agent_initial = f.reply(&f.other, &agent_root, "initial human", 31).await;
     f.mark_through(Some(&agent_root), &agent_initial).await;
-    assert!(!f.row(&agent_root.id.to_hex()).await.unread);
-
-    //    5a. Reader's own agent posts agents-only → stays read, preview unchanged.
-    let own_agent_quiet = f.event(
+    let own_quiet = f.event(
         &my_agent,
         9,
-        "own agent quiet progress",
+        "own agent quiet",
         32,
         vec![auth_tag(), agents()],
     );
-    f.store(&own_agent_quiet, f.channel, Some((&agent_root, false)))
+    f.store(&own_quiet, f.channel, Some((&agent_root, false)))
         .await;
     let row = f.row(&agent_root.id.to_hex()).await;
-    assert!(
-        !row.unread,
-        "reader's own agent agents-only reply must not mark unread"
-    );
-    assert_eq!(preview_text(&row), Some("initial human"));
-
-    //    5b. Reader's own agent posts ordinary reply → becomes preview & unread.
-    let own_agent_real = f.event(
-        &my_agent,
-        9,
-        "own agent finished task",
-        33,
-        vec![auth_tag()],
-    );
-    f.store(&own_agent_real, f.channel, Some((&agent_root, false)))
+    assert!(!row.unread && preview_text(&row) == Some("initial human"));
+    let own_real = f.event(&my_agent, 9, "own agent finished", 33, vec![auth_tag()]);
+    f.store(&own_real, f.channel, Some((&agent_root, false)))
         .await;
     let row = f.row(&agent_root.id.to_hex()).await;
-    assert!(
-        row.unread,
-        "reader's own agent ordinary reply must mark thread unread"
-    );
-    assert_eq!(preview_text(&row), Some("own agent finished task"));
-    f.mark_through(Some(&agent_root), &own_agent_real).await;
+    assert!(row.unread && preview_text(&row) == Some("own agent finished"));
+    f.mark_through(Some(&agent_root), &own_real).await;
 
-    // 6. A thread already manually marked unread: stays unread across an
-    //    agents-only reply (from another user or yourself) and keeps its preview.
+    // 6. Manual unread survives agents-only replies (other & self) without moving preview.
     assert_eq!(
         f.intent(ReadIntent::MarkUnread {
             target: f.target(Some(&agent_root)),
@@ -3866,181 +3830,219 @@ async fn activity_skip_agents_only_threads_core_cases() {
         .await,
         IntentOutcome::Applied
     );
-    assert!(f.row(&agent_root.id.to_hex()).await.unread);
-    let q_while_flagged = f.event(&f.other, 9, "quiet while flagged", 34, vec![agents()]);
-    f.store(&q_while_flagged, f.channel, Some((&agent_root, false)))
-        .await;
+    store_quiet(&f, &f.other, &agent_root, "quiet while flagged", 34).await;
     let row = f.row(&agent_root.id.to_hex()).await;
-    assert!(
-        row.unread,
-        "manual unread flag must survive an agents-only reply"
-    );
-    assert_eq!(preview_text(&row), Some("own agent finished task"));
-    let my_q_while_flagged = f.event(&f.me, 9, "my quiet while flagged", 35, vec![agents()]);
-    f.store(&my_q_while_flagged, f.channel, Some((&agent_root, false)))
-        .await;
+    assert!(row.unread && preview_text(&row) == Some("own agent finished"));
+    store_quiet(&f, &f.me, &agent_root, "my quiet while flagged", 35).await;
     let row = f.row(&agent_root.id.to_hex()).await;
-    assert!(
-        row.unread,
-        "manual unread flag must survive my own agents-only reply"
-    );
-    assert_eq!(preview_text(&row), Some("own agent finished task"));
+    assert!(row.unread && preview_text(&row) == Some("own agent finished"));
 }
 
-/// Regression test for #10409 Round 1 & Round 2:
-/// - A person's reply followed by >512 agents-only replies stays unread and
-///   keeps its preview, both live and after a cold rebuild or deletion of a
-///   newer earning reply.
-/// - Once `verified_received_at` is recorded by the fill scan, subsequent reads
-///   report zero wanting threads (no per-list-read rescans).
-/// - Deleting an unread reply under a newer agents-only reply surfaces to
-///   aged `since` readers.
+/// Recursively inspect a Postgres `EXPLAIN (ANALYZE, FORMAT JSON)` plan tree.
+fn explain_stats(node: &serde_json::Value) -> (bool, bool, u64, bool) {
+    let node_type = node["Node Type"].as_str().unwrap_or("");
+    let relation = node["Relation Name"].as_str().unwrap_or("");
+    let index = node["Index Name"].as_str().unwrap_or("");
+    let loops = node["Actual Loops"].as_u64().unwrap_or(0);
+    let rows = node["Actual Rows"].as_u64().unwrap_or(0) * loops;
+    let mut used_idx = index == "idx_thread_metadata_attention_received";
+    let mut bad_events = loops > 0
+        && relation.starts_with("events")
+        && matches!(node_type, "Seq Scan" | "Bitmap Heap Scan");
+    let mut tm_rows = if relation == "thread_metadata" {
+        rows
+    } else {
+        0
+    };
+    let mut bad_jsonb = node_type == "Function Scan"
+        && node["Function Name"].as_str() == Some("jsonb_array_elements")
+        && rows > 1;
+    if let Some(plans) = node["Plans"].as_array() {
+        for child in plans {
+            let (u, b, t, j) = explain_stats(child);
+            used_idx |= u;
+            bad_events |= b;
+            tm_rows += t;
+            bad_jsonb |= j;
+        }
+    }
+    (used_idx, bad_events, tm_rows, bad_jsonb)
+}
+
+async fn bulk_insert_quiet(
+    f: &Fixture,
+    root: &Event,
+    prefix: &str,
+    count: i64,
+    base_ts: DateTime<chrono::Utc>,
+    same_second_head: i64,
+    noise: i64,
+) {
+    let root_ts = DateTime::from_timestamp(root.created_at.as_secs() as i64, 0).expect("ts");
+    sqlx::query(
+        "WITH gen AS (
+            SELECT g, decode($8 || lpad(to_hex(g), 62, '0'), 'hex') AS id,
+                $3::timestamptz + make_interval(secs => CASE WHEN g <= $9 THEN 0 ELSE (g / 100) + 1 END) AS ts
+            FROM generate_series(1, $10) AS g
+        ), noise AS (
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
+            SELECT $1, decode('dd' || lpad(to_hex(g), 62, '0'), 'hex'), $4,
+                $3::timestamptz - make_interval(secs => g), 9, '[]'::jsonb, 'n', $5, $3::timestamptz, $2
+            FROM generate_series(1, $11) AS g
+        ), ins_e AS (
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
+            SELECT $1, id, $4, ts, 9, '[[\"audience\",\"agents\"]]'::jsonb, 'q', $5, ts, $2 FROM gen
+        )
+        INSERT INTO thread_metadata (community_id, event_created_at, event_id, channel_id,
+            parent_event_id, parent_event_created_at, root_event_id, root_event_created_at,
+            depth, broadcast, attention_received_at)
+        SELECT $1, ts, id, $2, $6, $7, $6, $7, 1, false, '-infinity'::timestamptz FROM gen",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(base_ts)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind(&[0u8; 64][..])
+    .bind(root.id.as_bytes().as_slice())
+    .bind(root_ts)
+    .bind(prefix)
+    .bind(same_second_head)
+    .bind(count)
+    .bind(noise)
+    .execute(&f.pool)
+    .await
+    .expect("bulk insert quiet replies");
+}
+
+async fn drop_thread_head(f: &Fixture, root: &Event) {
+    sqlx::query("DELETE FROM thread_heads WHERE community_id = $1 AND root_id = $2")
+        .bind(f.community.as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .execute(&f.pool)
+        .await
+        .expect("drop thread_heads");
+}
+
+/// Regression tests for quiet tails, EXPLAIN zero-rescan work, >8,704 quiet
+/// replies (P1 #3), arrival/signed-time skew (P1 #2, P2 #4), and deletions.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     let f = fixture().await;
     let _guard = SkipAgentsOnlyGuard::enable();
     f.list().await;
-    let agents = || Tag::parse(["audience", "agents"]).expect("tag");
+    let at = |event: &Event| {
+        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
+    };
 
     let root = f.post(&f.me, "deep thread root", 1).await;
     let p1 = f.reply(&f.other, &root, "older person reply", 2).await;
     let p2 = f.reply(&f.other, &root, "newer person reply", 3).await;
 
-    // Insert 520 agents-only replies (> FILL_SCAN = 512) after `p2`.
-    let at = |event: &Event| {
-        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
-    };
-    let mut quiet_events = Vec::with_capacity(520);
-    for i in 0..520u64 {
-        let q = f.event(
-            &f.other,
-            9,
-            &format!("agent step {i}"),
-            10 + (i / 10),
-            vec![agents()],
-        );
-        let meta = ThreadMetadataParams {
-            event_id: q.id.as_bytes(),
-            event_created_at: at(&q),
-            channel_id: f.channel,
-            parent_event_id: Some(root.id.as_bytes()),
-            parent_event_created_at: Some(at(&root)),
-            root_event_id: Some(root.id.as_bytes()),
-            root_event_created_at: Some(at(&root)),
-            depth: 1,
-            broadcast: false,
-        };
-        let (_, inserted) =
-            f.db.insert_event_with_thread_metadata(
-                crate::Scope::Channel(f.community, f.channel),
-                &q,
-                Some(meta),
-            )
-            .await
-            .expect("insert quiet reply");
-        assert!(inserted);
-        quiet_events.push(q);
-    }
+    // 600 quiet replies (20 in `p2`'s exact second) + 10,000 channel noise rows.
+    bulk_insert_quiet(&f, &root, "cc", 600, at(&p2), 20, 10_000).await;
     flush().await;
 
-    // Live path: `p2` is still the preview and unread, despite 520 agents-only
-    // replies after it.
     let row = f.row(&root.id.to_hex()).await;
-    assert!(row.unread);
-    assert_eq!(preview_text(&row), Some("newer person reply"));
+    assert!(row.unread && preview_text(&row) == Some("newer person reply"));
     assert_eq!(row.preview.as_ref().unwrap().id, p2.id.to_hex());
 
-    // After that first read filled `verified_received_at`, a second freshness
-    // probe must find ZERO wanting threads (no per-list-read rescan/rebuild).
+    // Assert `filtered_verified_at` is stamped and EXPLAIN proves zero quiet-tail rescan.
     let verified: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT verified_received_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+        "SELECT filtered_verified_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
     )
     .bind(f.community.as_uuid())
     .bind(root.id.as_bytes().as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("verified_received_at");
-    assert!(verified.is_some(), "fill must stamp verified_received_at");
+    .expect("filtered_verified_at");
+    assert!(verified.is_some());
+
+    sqlx::query("ANALYZE events, thread_metadata, thread_heads, personal_read_frontiers")
+        .execute(&f.pool)
+        .await
+        .expect("analyze");
     let mut conn = f.pool.acquire().await.expect("acquire");
-    let wanting = fill::wanting_threads(
+    assert!(fill::wanting_threads(
         &mut conn,
         f.community,
         &f.me.public_key().to_bytes(),
         None,
-        true,
+        true
     )
     .await
-    .expect("wanting_threads");
+    .expect("wanting_threads")
+    .is_empty());
+    let plan: serde_json::Value = sqlx::query_scalar(sqlx::AssertSqlSafe(format!(
+        "EXPLAIN (ANALYZE, FORMAT JSON) {}",
+        fill::wanting_threads_sql(true)
+    )))
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(None::<&[Vec<u8>]>)
+    .bind(4096_i64)
+    .bind(HORIZON_SECONDS as f64)
+    .bind(512_i64)
+    .fetch_one(&mut *conn)
+    .await
+    .expect("explain wanting_threads");
+    let (used_idx, bad_events, tm_rows, bad_jsonb) = explain_stats(&plan[0]["Plan"]);
     assert!(
-        wanting.is_empty(),
-        "steady-state read after quiet tail must find no wanting threads: {wanting:?}"
+        used_idx,
+        "must use idx_thread_metadata_attention_received: {plan}"
+    );
+    assert!(!bad_events, "must not Seq/Bitmap scan events: {plan}");
+    assert!(
+        tm_rows <= 1,
+        "scanned {tm_rows} thread_metadata rows on 600-quiet tail: {plan}"
+    );
+    assert!(
+        !bad_jsonb,
+        "evaluated jsonb_array_elements on quiet tail: {plan}"
     );
     drop(conn);
 
-    // Delete `p2` while 520 agents-only replies sit after it: rebuild must walk
-    // backward past the 520 quiet replies and recover `p1` (still unread).
-    sqlx::query(
-        "UPDATE events SET deleted_at = now() \
-         WHERE community_id = $1 AND created_at = $2 AND id = $3",
-    )
-    .bind(f.community.as_uuid())
-    .bind(at(&p2))
-    .bind(p2.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("delete p2");
-
+    // Delete `p2` under 600 quiet replies + cold rebuild both recover `p1`.
+    soft_delete_event(&f, &p2).await;
     let row = f.row(&root.id.to_hex()).await;
-    assert!(
-        row.unread,
-        "p1 behind 520 agents-only replies must stay unread"
-    );
-    assert_eq!(preview_text(&row), Some("older person reply"));
+    assert!(row.unread && preview_text(&row) == Some("older person reply"));
     assert_eq!(row.preview.as_ref().unwrap().id, p1.id.to_hex());
-
-    // Cold rebuild (drop thread_heads row completely) behind 520 quiet replies:
-    // must still recover `p1`.
-    sqlx::query("DELETE FROM thread_heads WHERE community_id = $1 AND root_id = $2")
-        .bind(f.community.as_uuid())
-        .bind(root.id.as_bytes().as_slice())
-        .execute(&f.pool)
-        .await
-        .expect("drop thread_heads row");
+    drop_thread_head(&f, &root).await;
     let row = f.row(&root.id.to_hex()).await;
-    assert!(row.unread);
-    assert_eq!(preview_text(&row), Some("older person reply"));
+    assert!(row.unread && preview_text(&row) == Some("older person reply"));
 
-    // Deleting an unread ordinary reply under a newer agents-only reply must
-    // report the updated thread (now read) to an aged `since` reader.
+    // P1 #2, P1 #3 (>8,704 quiet replies), P2 #4 (±900s skew): later-arriving
+    // slower-clock reply wins over read fast-clock reply even under 9,000 quiet replies.
+    let skew_root = f.post(&f.me, "skew root", 200).await;
+    let p_read = f.reply(&f.other, &skew_root, "read fast clock", 800).await;
+    f.mark_through(Some(&skew_root), &p_read).await;
+    let p_unread = f
+        .reply(&f.other, &skew_root, "unread slow clock", 210)
+        .await;
+    let base_ts = DateTime::from_timestamp(f.base as i64 + 801, 0).expect("ts");
+    bulk_insert_quiet(&f, &skew_root, "aa", 9_000, base_ts, 0, 0).await;
+    assert_eq!(
+        f.intent(ReadIntent::MarkUnread {
+            target: f.target(Some(&skew_root)),
+            message_id: None,
+        })
+        .await,
+        IntentOutcome::Applied
+    );
+    drop_thread_head(&f, &skew_root).await;
+    let skew_row = f.row(&skew_root.id.to_hex()).await;
+    assert!(skew_row.unread && preview_text(&skew_row) == Some("unread slow clock"));
+    assert_eq!(skew_row.preview.as_ref().unwrap().id, p_unread.id.to_hex());
+
+    // Deleting unread/last earning replies under a quiet tail updates/removes on `since`.
     let s_root = f.post(&f.me, "since delete root", 100).await;
     let s_read = f.reply(&f.other, &s_root, "already read", 101).await;
     f.mark_through(Some(&s_root), &s_read).await;
     let s_unread = f.reply(&f.other, &s_root, "will be deleted", 102).await;
-    let s_quiet = f.event(&f.other, 9, "quiet on top", 103, vec![agents()]);
-    f.store(&s_quiet, f.channel, Some((&s_root, false))).await;
-    let initial = f.list().await;
-    let marker = initial.marker.expect("marker");
-    assert!(
-        initial
-            .rows
-            .iter()
-            .find(|r| r.id == s_root.id.to_hex())
-            .expect("s_root row")
-            .unread
-    );
+    store_quiet(&f, &f.other, &s_root, "quiet on top", 103).await;
+    let marker = f.list().await.marker.expect("marker");
     f.quiet().await;
-    sqlx::query(
-        "UPDATE events SET deleted_at = now() \
-         WHERE community_id = $1 AND created_at = $2 AND id = $3",
-    )
-    .bind(f.community.as_uuid())
-    .bind(at(&s_unread))
-    .bind(s_unread.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("delete s_unread");
-
+    soft_delete_event(&f, &s_unread).await;
     let delta = f
         .read(&Query {
             kinds: vec![RowKind::Thread],
@@ -4051,131 +4053,142 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
         .rows
         .iter()
         .find(|r| r.id == s_root.id.to_hex())
-        .expect("since must report s_root after deleting unread reply under quiet tail");
-    assert!(!updated.unread);
-    assert_eq!(preview_text(updated), Some("already read"));
+        .expect("s_root delta");
+    assert!(!updated.unread && preview_text(updated) == Some("already read"));
 
-    // Deleting the last earning reply when only a quiet reply remains removes
-    // the thread on `since`.
     let marker = delta.marker.expect("marker");
     f.quiet().await;
-    sqlx::query(
-        "UPDATE events SET deleted_at = now() \
-         WHERE community_id = $1 AND created_at = $2 AND id = $3",
-    )
-    .bind(f.community.as_uuid())
-    .bind(at(&s_read))
-    .bind(s_read.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("delete s_read");
+    soft_delete_event(&f, &s_read).await;
     let delta = f
         .read(&Query {
             kinds: vec![RowKind::Thread],
             select: Select::Since(marker),
         })
         .await;
-    assert!(
-        delta
-            .removed
-            .iter()
-            .any(|r| r.kind == RowKind::Thread && r.id == s_root.id.to_hex()),
-        "removing the last earning reply must report thread removed: {:?}",
-        delta.removed
-    );
+    assert!(delta
+        .removed
+        .iter()
+        .any(|r| r.kind == RowKind::Thread && r.id == s_root.id.to_hex()));
 }
 
-/// Regression test for #10409 Round 2 lost-write + staged-delete + toggle:
-/// - Lost background write for an ordinary reply followed by an agents-only
-///   reply still heals on the next read.
-/// - A staged earning reply deleted before the writer flushes distrusts the
-///   row so the next read recovers an older live reply.
-/// - Toggling the setting OFF → ON repairs existing agents-only `thread_heads`
-///   rows (on read and via `warm_activity`), and ON → OFF restores main's
-///   behavior.
+/// Regression test for lost writes, edits/non-eligible threaded events (P2 #6),
+/// staged deletes flag-on vs flag-off (P2 #7), late-commit gap, and ON↔OFF
+/// toggle parity (P2 #8).
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle() {
     let f = fixture().await;
     f.list().await;
-    let agents = || Tag::parse(["audience", "agents"]).expect("tag");
-    let at = |event: &Event| {
-        DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp")
-    };
 
-    // 1. Toggle OFF → ON: write an agents-only preview while OFF, then turn ON.
+    // 0. P2 #7: Flag OFF staged-delete parity (preserves `seen_at`, leaves `updated_at`).
+    let off_root = f.post(&f.me, "off staged delete", 1).await;
+    f.reply(&f.other, &off_root, "off base", 2).await;
+    f.list().await;
+    let head_state = |root: &Event| {
+        let pool = f.pool.clone();
+        let community = f.community;
+        let id = root.id.as_bytes().to_vec();
+        async move {
+            sqlx::query_as::<_, (Option<DateTime<chrono::Utc>>, DateTime<chrono::Utc>)>(
+                "SELECT seen_at, updated_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+            )
+            .bind(community.as_uuid())
+            .bind(&id)
+            .fetch_one(&pool)
+            .await
+            .expect("head_state")
+        }
+    };
+    let (seen_before, updated_before) = head_state(&off_root).await;
+    set_writer_enabled(false);
+    let off_del = f.event(&f.other, 9, "off deleted", 5, vec![]);
+    f.insert(&off_del, f.channel, Some((&off_root, false)))
+        .await;
+    soft_delete_event(&f, &off_del).await;
+    set_writer_enabled(true);
+    writer::write_late_for_test(
+        &f.pool,
+        f.community,
+        f.channel,
+        writer::LateWrite {
+            reply: Some((*off_root.id.as_bytes(), &off_del, chrono::Utc::now())),
+            ..writer::LateWrite::default()
+        },
+    )
+    .await;
+    let (seen_after, updated_after) = head_state(&off_root).await;
+    assert_eq!(seen_after, seen_before);
+    assert!(seen_after.is_some());
+    assert_eq!(updated_after, updated_before);
+
+    // 1. Toggle OFF → ON repairs existing agents-only head; warm_activity is idempotent.
     let toggle_root = f.post(&f.me, "toggle root", 10).await;
     let toggle_person = f.reply(&f.other, &toggle_root, "before toggle", 11).await;
     f.mark_through(Some(&toggle_root), &toggle_person).await;
-    let toggle_quiet = f.event(&f.other, 9, "quiet before toggle", 12, vec![agents()]);
-    f.store(&toggle_quiet, f.channel, Some((&toggle_root, false)))
-        .await;
+    store_quiet(&f, &f.other, &toggle_root, "quiet before toggle", 12).await;
     assert!(f.row(&toggle_root.id.to_hex()).await.unread);
-    assert_eq!(
-        preview_text(&f.row(&toggle_root.id.to_hex()).await),
-        Some("quiet before toggle")
-    );
 
     let _guard = SkipAgentsOnlyGuard::enable();
-    // On-read repair heals the pre-existing agents-only `thread_heads` row.
     let repaired = f.row(&toggle_root.id.to_hex()).await;
-    assert!(!repaired.unread);
-    assert_eq!(preview_text(&repaired), Some("before toggle"));
-    // `warm_activity(_, true)` is idempotent after repair.
-    let warmed =
+    assert!(!repaired.unread && preview_text(&repaired) == Some("before toggle"));
+    assert_eq!(
         f.db.warm_activity(f.community, true)
             .await
-            .expect("warm_activity with skip on");
-    assert_eq!(warmed.threads, 0);
+            .expect("warm")
+            .threads,
+        0
+    );
 
-    // 2. Lost background write for an ordinary reply `p1`, followed by an
-    //    agents-only reply `q1` with writer enabled: next read must heal `p1`.
+    // 2. P2 #6 + lost write + late-commit gap: lost ordinary reply `p1` before
+    //    quiet reply, threaded edit (40003), and non-eligible event (40007).
     let lost_root = f.post(&f.me, "lost write root", 20).await;
     let p0 = f.reply(&f.other, &lost_root, "p0 read", 21).await;
     f.mark_through(Some(&lost_root), &p0).await;
-    assert!(!f.row(&lost_root.id.to_hex()).await.unread);
-
     set_writer_enabled(false);
     let p1 = f.event(&f.other, 9, "p1 lost write", 22, vec![]);
     f.insert(&p1, f.channel, Some((&lost_root, false))).await;
     set_writer_enabled(true);
-
-    let q1 = f.event(&f.other, 9, "q1 after lost p1", 23, vec![agents()]);
-    f.store(&q1, f.channel, Some((&lost_root, false))).await;
-
-    let row = f.row(&lost_root.id.to_hex()).await;
-    assert!(
-        row.unread,
-        "lost ordinary reply before quiet reply must heal"
+    store_quiet(&f, &f.other, &lost_root, "q1 after lost p1", 23).await;
+    let edit_ev = f.event(
+        &f.other,
+        40003,
+        "edited p0",
+        24,
+        vec![Tag::parse(["e", &p0.id.to_hex()]).expect("e")],
     );
-    assert_eq!(preview_text(&row), Some("p1 lost write"));
+    f.store(&edit_ev, f.channel, Some((&lost_root, false)))
+        .await;
+    let non_elig = f.event(&f.other, 40007, "non-eligible", 25, vec![]);
+    f.store(&non_elig, f.channel, Some((&lost_root, false)))
+        .await;
+    let row = f.row(&lost_root.id.to_hex()).await;
+    assert!(row.unread && preview_text(&row) == Some("p1 lost write"));
+    let mut conn = f.pool.acquire().await.expect("acquire");
+    assert!(fill::wanting_threads(
+        &mut conn,
+        f.community,
+        &f.me.public_key().to_bytes(),
+        Some(&[lost_root.id.as_bytes().to_vec()]),
+        true,
+    )
+    .await
+    .expect("wanting")
+    .is_empty());
+    drop(conn);
 
-    // 3. Staged earning reply deleted before the writer flushes: `apply_one`
-    //    distrusts the row (`seen_at` NULL) so the next read recovers `older`.
+    // 3. Staged earning reply deleted before flush (flag ON) clears `filtered_verified_at`.
     let batch_root = f.post(&f.me, "batch delete root", 30).await;
     let base = f.reply(&f.other, &batch_root, "base read", 31).await;
     f.mark_through(Some(&batch_root), &base).await;
-    assert!(!f.row(&batch_root.id.to_hex()).await.unread);
-
     set_writer_enabled(false);
     let older = f.event(&f.other, 9, "older live in batch", 32, vec![]);
     f.insert(&older, f.channel, Some((&batch_root, false)))
         .await;
-    let newer_deleted = f.event(&f.other, 9, "newer deleted before flush", 33, vec![]);
+    let newer_deleted = f.event(&f.other, 9, "newer deleted", 33, vec![]);
     f.insert(&newer_deleted, f.channel, Some((&batch_root, false)))
         .await;
-    sqlx::query(
-        "UPDATE events SET deleted_at = now() \
-         WHERE community_id = $1 AND created_at = $2 AND id = $3",
-    )
-    .bind(f.community.as_uuid())
-    .bind(at(&newer_deleted))
-    .bind(newer_deleted.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("delete newer before flush");
+    soft_delete_event(&f, &newer_deleted).await;
     set_writer_enabled(true);
-
     writer::write_late_for_test(
         &f.pool,
         f.community,
@@ -4190,25 +4203,102 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
         },
     )
     .await;
-    let seen: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT seen_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    let verified: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
+        "SELECT filtered_verified_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
     )
     .bind(f.community.as_uuid())
     .bind(batch_root.id.as_bytes().as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("seen_at");
-    assert!(
-        seen.is_none(),
-        "deleted staged reply must distrust thread_heads"
-    );
+    .expect("filtered_verified_at");
+    assert!(verified.is_none());
     let row = f.row(&batch_root.id.to_hex()).await;
-    assert!(row.unread);
-    assert_eq!(preview_text(&row), Some("older live in batch"));
+    assert!(row.unread && preview_text(&row) == Some("older live in batch"));
 
-    // 4. Toggle back OFF restores main's behavior on the next read.
+    // 4. P2 #8: ON → OFF rollback even when newest quiet reply (>900s ahead of
+    //    older live quiet reply) was deleted while ON.
+    let rb_root = f.post(&f.me, "rollback root", 100).await;
+    let rb_p1 = f.reply(&f.other, &rb_root, "rb person read", 101).await;
+    f.mark_through(Some(&rb_root), &rb_p1).await;
+    store_quiet(&f, &f.other, &rb_root, "rb older quiet", 102).await;
+    let rb_a2 = store_quiet(&f, &f.other, &rb_root, "rb newer quiet deleted", 1200).await;
+    assert!(!f.row(&rb_root.id.to_hex()).await.unread);
+    soft_delete_event(&f, &rb_a2).await;
+
     drop(_guard);
     let restored = f.row(&toggle_root.id.to_hex()).await;
-    assert!(restored.unread);
-    assert_eq!(preview_text(&restored), Some("quiet before toggle"));
+    assert!(restored.unread && preview_text(&restored) == Some("quiet before toggle"));
+    let rb_restored = f.row(&rb_root.id.to_hex()).await;
+    assert!(rb_restored.unread && preview_text(&rb_restored) == Some("rb older quiet"));
+}
+
+/// P1 #1 regression: rollout OFF → ON repairs `thread_heads` past engagement
+/// rank 512 (35-day-old followed thread with pre-migration `attention_received_at
+/// IS NULL` rows, and freshly followed thread with `engaged_at = epoch 0`).
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows() {
+    let f = fixture().await;
+    f.list().await;
+
+    let old_root = f.post(&f.me, "rank 520 root", 1).await;
+    let old_p1 = f.reply(&f.other, &old_root, "legacy person reply", 2).await;
+    store_quiet(&f, &f.other, &old_root, "quiet head on old", 3).await;
+    f.follow(&old_root, Follow::Followed).await;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(old_root.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("age old_root engagement");
+    sqlx::query(
+        "UPDATE thread_metadata SET attention_received_at = NULL \
+         WHERE community_id = $1 AND root_event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(old_root.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("simulate pre-migration rows");
+
+    let fresh_root = f.post(&f.other, "fresh followed root", 4).await;
+    f.follow(&fresh_root, Follow::Followed).await;
+    store_quiet(&f, &f.other, &fresh_root, "quiet on fresh followed", 5).await;
+
+    let now_ts = chrono::Utc::now();
+    sqlx::query(
+        "WITH gen AS (
+            SELECT g, decode('bb' || lpad(to_hex(g), 62, '0'), 'hex') AS root_id
+            FROM generate_series(1, 520) AS g
+        ), ins_f AS (
+            INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, state, engaged_at)
+            SELECT $1, $2, $3, root_id, 'default', $4 - make_interval(secs => g) FROM gen
+        )
+        INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at)
+        SELECT $1, root_id, $3, $4, $4 FROM gen",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(now_ts)
+    .execute(&f.pool)
+    .await
+    .expect("seed 520 engaged threads");
+    let _ = f.list().await;
+
+    let _guard = SkipAgentsOnlyGuard::enable();
+    let page = f.list().await;
+    let old_row = page
+        .rows
+        .iter()
+        .find(|r| r.id == old_root.id.to_hex())
+        .expect("old rank-520");
+    assert!(old_row.unread && preview_text(old_row) == Some("legacy person reply"));
+    assert_eq!(old_row.preview.as_ref().unwrap().id, old_p1.id.to_hex());
+    assert!(page.rows.iter().all(|r| r.id != fresh_root.id.to_hex()));
 }

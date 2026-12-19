@@ -338,7 +338,7 @@ async fn forget_activity_previews(
     sqlx::query(
         "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
-            seen_at = NULL, updated_at = clock_timestamp()
+            seen_at = NULL, filtered_verified_at = NULL, updated_at = clock_timestamp()
         FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
             JOIN thread_metadata tm ON tm.community_id = $1
                 AND tm.event_id = decode(w.row_key->>'id','hex')
@@ -442,7 +442,7 @@ pub(super) async fn forget_stale_previews(
     sqlx::query(
         "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
-            seen_at = NULL, updated_at = clock_timestamp()
+            seen_at = NULL, filtered_verified_at = NULL, updated_at = clock_timestamp()
         WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
     )
     .bind(community)

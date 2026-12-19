@@ -15,6 +15,9 @@ CREATE TABLE thread_metadata (
     descendant_count        INT NOT NULL DEFAULT 0,
     last_reply_at           TIMESTAMPTZ,
     broadcast               BOOLEAN NOT NULL DEFAULT FALSE,
+    -- Relay arrival of an eligible attention-earning reply; '-infinity' for
+    -- classified non-earning/ineligible rows; NULL for pre-migration rows.
+    attention_received_at   TIMESTAMPTZ,
     PRIMARY KEY (community_id, event_created_at, event_id)
 );
 
@@ -22,6 +25,9 @@ CREATE INDEX idx_thread_metadata_parent ON thread_metadata (community_id, parent
 CREATE INDEX idx_thread_metadata_root ON thread_metadata (community_id, root_event_id);
 CREATE INDEX idx_thread_metadata_window
     ON thread_metadata (community_id, root_event_id, event_created_at DESC, event_id ASC);
+CREATE INDEX idx_thread_metadata_attention_received
+    ON thread_metadata (community_id, root_event_id, attention_received_at DESC, event_id ASC)
+    WHERE attention_received_at > '-infinity'::timestamptz;
 CREATE INDEX idx_thread_metadata_channel_depth
     ON thread_metadata (community_id, channel_id, depth, event_created_at);
 CREATE INDEX idx_thread_metadata_event_id ON thread_metadata (community_id, event_id);
