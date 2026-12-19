@@ -14,10 +14,11 @@ CREATE TABLE thread_heads (
     -- Author time of the newest stored reply the row accounts for. NULL until
     -- the on-read fill has merged the thread's stored history.
     seen_at TIMESTAMPTZ,
-    -- When the on-read fill last verified this row with
-    -- BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED on. NULL until verified in
-    -- filtered mode or after distrust.
-    filtered_verified_at TIMESTAMPTZ,
+    -- Event ID of `activity_id` (or `''::bytea` when `activity_id IS NULL`)
+    -- last verified with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED` on. NULL
+    -- until verified in filtered mode or after distrust; any off-mode head
+    -- write changes `activity_id` or sets `seen_at`, invalidating it.
+    filtered_verified_id BYTEA,
     updated_at TIMESTAMPTZ NOT NULL,
     PRIMARY KEY (community_id, root_id)
 );

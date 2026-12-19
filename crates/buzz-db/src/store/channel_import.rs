@@ -1013,9 +1013,9 @@ async fn insert_imported_events_batch_tx(
                     community_id, event_created_at, event_id, channel_id,
                     parent_event_id, parent_event_created_at,
                     root_event_id, root_event_created_at,
-                    depth, broadcast
+                    depth, broadcast, attention_received_at
                 )
-                SELECT $1, u.event_created_at, u.event_id, $2, NULL, NULL, NULL, NULL, 0, false
+                SELECT $1, u.event_created_at, u.event_id, $2, NULL, NULL, NULL, NULL, 0, false, '-infinity'::timestamptz
                 FROM UNNEST($3::timestamptz[], $4::bytea[]) AS u(event_created_at, event_id)
                 ON CONFLICT DO NOTHING
                 "#,

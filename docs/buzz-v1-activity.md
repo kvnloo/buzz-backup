@@ -642,7 +642,7 @@ relay and agree on every device.
 | Table | One row per | Holds |
 |---|---|---|
 | `channel_heads` | conversation | newest top-level message with its arrival, text and latest edit |
-| `thread_heads` | thread with a reply | newest reply (or newest reply that earns attention when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`) with its arrival, text and `filtered_verified_at` |
+| `thread_heads` | thread with a reply | newest reply (or newest reply that earns attention when `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`) with its arrival, text and `filtered_verified_id` |
 | `personal_read_frontiers` | person and scope | read position and the message it was read through, the message "mark unread from here" named, state, manual unread, when the person was last part of the thread, their change counter at their last write |
 | `personal_read_accounts` | person | when unread tracking started, their change counter, when the NIP-RS carryover closed |
 | `event_mentions` | person tagged in an event | now also the event's arrival and thread root, and when the person read it on its own (`read_at`) |
@@ -782,13 +782,15 @@ These are accepted. Each is rare, and the counters above watch the first two.
   thread replies) shows no preview until a new one arrives. When
   `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set, thread repair and
   freshness checks read `idx_thread_metadata_attention_received` directly by
-  arrival (`attention_received_at DESC, event_id ASC`), falling back to
-  pre-migration rows (`attention_received_at IS NULL`) only when no indexed
-  live attention-earning reply exists. Quiet agents-only tails of any length
-  scan zero replies on steady-state list reads and never bury an earlier
-  attention-earning reply. `thread_heads.filtered_verified_at` records that a
-  row has been verified in filtered mode; any unverified row is repaired on
-  read regardless of engagement rank.
+  arrival (`attention_received_at DESC, event_id ASC` with `LIMIT 1`);
+  pre-migration rows (`attention_received_at IS NULL`) are classified ahead of
+  time by the resumable `buzz-admin backfill-thread-attention` command. Quiet
+  agents-only tails of any length scan zero replies on steady-state list reads
+  and never bury an earlier attention-earning reply.
+  `thread_heads.filtered_verified_id` binds filtered verification to the exact
+  `activity_id` it verified (or `''::bytea` when empty) while `seen_at IS NULL`;
+  any unverified row — including one modified while the setting was off — is
+  repaired on read regardless of engagement rank.
 - Each signal makes a device with the mention feed open read the feed's first
   page again, even for a write in an unrelated channel, because `since` does
   not name the mention rows whose read state changed. It is at most one read
@@ -824,20 +826,28 @@ the position it moved back to. A relay built before 20261209170110 never reads
 or writes them. A read returns the message only while the position is still
 that one, so a value left behind once a relay of either build moves the
 position is never returned. 20261219220000 adds two nullable columns with no
-default and no CHECK: `thread_heads.filtered_verified_at` and
+default and no CHECK: `thread_heads.filtered_verified_id` and
 `thread_metadata.attention_received_at`. 20261219220100 builds the partial
 index `idx_thread_metadata_attention_received` (`WHERE attention_received_at >
 '-infinity'::timestamptz`), which starts empty on existing rows and indexes
-only eligible attention-earning replies. Deploy this release (with
-`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=false`) across every relay before
-enabling `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning that setting
-on repairs existing `thread_heads` rows whose cached preview was agents-only on
-read regardless of engagement rank (or ahead of time for the last 30 days with
-`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true buzz-admin warm-activity`);
-filtered writes leave `thread_heads.seen_at` NULL so turning the setting back
-off restores main's behavior on the next read or `warm-activity` without losing
-data (for threads past engagement rank 512 and older than 30 days that were
-rebuilt while on, run a named read or `warm-activity` / reset if needed).
+only eligible attention-earning replies. Apply both 20261219220000 and
+20261219220100 before deploying any pod at this release (whether
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED` is `true` or `false`, because
+ingest, import, soft-delete and user-deletion write the new columns
+unconditionally). Deploy this release fleet-wide with
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=false` until no older pods remain,
+then run `buzz-admin backfill-thread-attention` for each community (resumable,
+bounded 1,000-row transactions, safe while serving) to classify pre-migration
+`thread_metadata` rows before enabling
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning the setting on repairs
+existing `thread_heads` rows whose cached preview was agents-only on read
+regardless of engagement rank (or ahead of time for the last 30 days with
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true buzz-admin warm-activity`, which
+also drains any remaining `NULL` rows first). Filtered writes leave
+`thread_heads.seen_at` NULL so turning the setting back off lets `main`'s reads
+repair rows within the 512-thread probe cap and `warm-activity` rebuilds threads
+with replies in the last 30 days; threads past engagement rank 512 and older
+than 30 days rebuild on a named read or their next reply.
 0119's inline build is bounded; on a large `event_mentions` build the index
 first (Rollout, step 0). The previous release never reads or writes the new columns, and its
 inserts keep working against the migrated schema.

@@ -111,6 +111,14 @@ enum Command {
     /// Safe while the relay serves, and safe to run again: it rebuilds only
     /// rows that are missing or behind.
     WarmActivity,
+    /// Classify pre-migration `thread_metadata.attention_received_at` rows
+    /// (`NULL` → arrival time or `'-infinity'`) in resumable bounded batches.
+    ///
+    /// Run once per community after every relay runs this release (with
+    /// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=false`) and before enabling
+    /// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Safe while relays serve
+    /// and idempotent on rerun.
+    BackfillThreadAttention,
     /// Generate a new Nostr keypair (for bootstrapping).
     GenerateKey,
     /// Run pending database migrations.
@@ -275,6 +283,7 @@ async fn run(cli: Cli) -> Result<i32> {
         Command::RepublishMembers => cmd_republish_members().await,
         Command::ListMembers => cmd_list_members().await,
         Command::WarmActivity => cmd_warm_activity().await,
+        Command::BackfillThreadAttention => cmd_backfill_thread_attention().await,
         Command::ProductFeedback {
             command: ProductFeedbackCommand::List { limit },
         } => cmd_list_product_feedback(limit).await,
@@ -738,6 +747,17 @@ async fn cmd_warm_activity() -> Result<i32> {
         );
         return Ok(4);
     }
+    Ok(0)
+}
+
+async fn cmd_backfill_thread_attention() -> Result<i32> {
+    let db = connect_db().await?;
+    let tenant = resolve_admin_tenant(&db).await?;
+    let result = db.backfill_thread_attention(tenant.community()).await?;
+    println!(
+        "scanned {} thread_metadata rows; classified {} ({} attention-earning)",
+        result.scanned, result.classified, result.earning
+    );
     Ok(0)
 }
 

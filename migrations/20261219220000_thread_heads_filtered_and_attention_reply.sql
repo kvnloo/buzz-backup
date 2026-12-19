@@ -5,7 +5,7 @@ SET LOCAL lock_timeout = '5s';
 SET LOCAL statement_timeout = '5s';
 
 ALTER TABLE thread_heads
-    ADD COLUMN IF NOT EXISTS filtered_verified_at TIMESTAMPTZ;
+    ADD COLUMN IF NOT EXISTS filtered_verified_id BYTEA;
 
 ALTER TABLE thread_metadata
     ADD COLUMN IF NOT EXISTS attention_received_at TIMESTAMPTZ;

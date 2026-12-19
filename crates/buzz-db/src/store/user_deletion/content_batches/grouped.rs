@@ -294,6 +294,18 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
     .execute(tx.conn())
     .await?;
     sqlx::query(
+        "UPDATE thread_metadata tm SET attention_received_at = '-infinity'::timestamptz
+        FROM content_batch_work w
+        WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_scrub'
+          AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
+          AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz
+          AND tm.attention_received_at > '-infinity'::timestamptz",
+    )
+    .bind(community)
+    .bind(number)
+    .execute(tx.conn())
+    .await?;
+    sqlx::query(
         "DELETE FROM agent_grant_admissions a USING content_batch_work w
         WHERE w.table_name='events' AND w.batch=$2 AND w.action IN ('would_delete','would_scrub')
           AND a.community_id=$1 AND a.event_id=decode(w.row_key->>'id','hex')",
@@ -338,7 +350,7 @@ async fn forget_activity_previews(
     sqlx::query(
         "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
-            seen_at = NULL, filtered_verified_at = NULL, updated_at = clock_timestamp()
+            seen_at = NULL, filtered_verified_id = NULL, updated_at = clock_timestamp()
         FROM (SELECT DISTINCT tm.root_event_id, tm.event_id FROM content_batch_work w
             JOIN thread_metadata tm ON tm.community_id = $1
                 AND tm.event_id = decode(w.row_key->>'id','hex')
@@ -442,7 +454,7 @@ pub(super) async fn forget_stale_previews(
     sqlx::query(
         "UPDATE thread_heads SET activity_at = NULL, activity_id = NULL,
             activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL,
-            seen_at = NULL, filtered_verified_at = NULL, updated_at = clock_timestamp()
+            seen_at = NULL, filtered_verified_id = NULL, updated_at = clock_timestamp()
         WHERE community_id = $1 AND root_id = ANY($2) AND activity_pubkey = ANY($3)",
     )
     .bind(community)

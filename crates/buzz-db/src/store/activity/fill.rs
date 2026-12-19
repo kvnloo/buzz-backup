@@ -44,6 +44,8 @@ const WARM_PAGE: i64 = 1024;
 const WARM_ATTEMPTS: u8 = 4;
 /// The span of history one step of the thread pass covers.
 const WARM_WINDOW_HOURS: i64 = 24;
+/// Rows scanned per transaction by [`Db::backfill_thread_attention`].
+const BACKFILL_ATTENTION_BATCH: i64 = 1000;
 
 /// How long after its signed time an event may still arrive. Ingest refuses
 /// an event signed more than 900 s from the relay's clock
@@ -99,8 +101,11 @@ fn channel_wanting() -> String {
 ///
 /// When `skip_agents_only_threads` is off, this SQL is byte-identical to
 /// `main`. When on, it probes `idx_thread_metadata_attention_received` by
-/// arrival so quiet agents-only tails scan zero replies, and treats any row
-/// with `filtered_verified_at IS NULL` as wanting.
+/// arrival with a scalar `ORDER BY ... LIMIT 1` subquery so the planner keeps
+/// the index order on populated tables and scans zero quiet replies (and at
+/// most 1 tuple even under arrival ties), and treats any row whose
+/// `filtered_verified_id` does not match its current `activity_id` (or whose
+/// `seen_at` is set by an off-mode writer) as wanting.
 fn thread_wanting(root: &str, channel: &str, skip_agents_only_threads: bool) -> String {
     if !skip_agents_only_threads {
         return format!(
@@ -127,17 +132,18 @@ fn thread_wanting(root: &str, channel: &str, skip_agents_only_threads: bool) -> 
     }
     format!(
         "(h.root_id IS NULL
-    OR h.filtered_verified_at IS NULL
-    OR EXISTS (SELECT 1 FROM thread_metadata n
+    OR h.seen_at IS NOT NULL
+    OR h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)
+    OR COALESCE((SELECT (h.activity_at IS NULL OR h.activity_id IS NULL
+            OR n.attention_received_at > h.activity_at
+            OR (n.attention_received_at = h.activity_at AND n.event_id < h.activity_id))
+        FROM thread_metadata n
         JOIN events e ON e.community_id = $1 AND e.created_at = n.event_created_at
             AND e.id = n.event_id
         WHERE n.community_id = $1 AND n.root_event_id = {root}
             AND n.attention_received_at > '-infinity'::timestamptz
-            AND n.attention_received_at >= COALESCE(h.activity_at, '-infinity'::timestamptz)
-            AND (h.activity_at IS NULL
-                OR n.attention_received_at > h.activity_at
-                OR (n.attention_received_at = h.activity_at AND n.event_id < h.activity_id))
-            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel})
+            AND e.kind IN ({kinds}) AND e.deleted_at IS NULL AND e.channel_id = {channel}
+        ORDER BY n.attention_received_at DESC, n.event_id ASC LIMIT 1), false)
     OR (h.activity_id IS NOT NULL AND NOT EXISTS (SELECT 1 FROM events e
         WHERE e.community_id = $1 AND e.created_at = h.activity_created_at
             AND e.id = h.activity_id AND e.deleted_at IS NULL AND {earns})))",
@@ -161,6 +167,17 @@ pub struct Warmed {
     /// Rows left as they were because their batch kept failing. A read
     /// rebuilds them, and so does another run.
     pub skipped: u64,
+}
+
+/// What [`Db::backfill_thread_attention`] classified.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct AttentionBackfilled {
+    /// `thread_metadata` rows scanned across all batches.
+    pub scanned: u64,
+    /// Rows whose `attention_received_at` moved from `NULL` to a value.
+    pub classified: u64,
+    /// Classified rows that earned attention and entered the partial index.
+    pub earning: u64,
 }
 
 /// Shared rows a read found wanting.
@@ -210,7 +227,8 @@ pub(super) async fn wanting_channels(
 // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
 pub(super) fn wanting_threads_sql(skip_agents_only_threads: bool) -> String {
     let missing = if skip_agents_only_threads {
-        "h.root_id IS NULL OR h.filtered_verified_at IS NULL"
+        "h.root_id IS NULL OR h.seen_at IS NOT NULL \
+            OR h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)"
     } else {
         "h.root_id IS NULL"
     };
@@ -383,7 +401,7 @@ impl Db {
                 sqlx::query(sqlx::AssertSqlSafe(format!(
                     "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL, \
                         activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
-                        seen_at = NULL, filtered_verified_at = NULL, updated_at = clock_timestamp() \
+                        seen_at = NULL, filtered_verified_id = NULL, updated_at = clock_timestamp() \
                      WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.activity_id IS NOT NULL \
                         AND NOT EXISTS (SELECT 1 FROM events e \
                             WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
@@ -463,6 +481,9 @@ impl Db {
             warmed.channels += channels.len() as u64 - skipped;
             warmed.skipped += skipped;
         }
+        if skip_agents_only_threads {
+            self.backfill_thread_attention(community).await?;
+        }
         // Threads by the time of their replies, one window of history at a
         // step, so no step reads more than a window of the reply index.
         let now: chrono::DateTime<chrono::Utc> = sqlx::query_scalar("SELECT now()")
@@ -515,6 +536,127 @@ impl Db {
             from = to;
         }
         Ok(warmed)
+    }
+
+    /// Classify pre-migration `thread_metadata` rows (`attention_received_at IS
+    /// NULL`) in resumable, keyset-paginated transactions over
+    /// `thread_metadata_pkey`. Safe while serving and idempotent on rerun:
+    /// already-classified pages perform zero `events` joins and zero writes.
+    pub async fn backfill_thread_attention(
+        &self,
+        community: CommunityId,
+    ) -> Result<AttentionBackfilled> {
+        self.backfill_thread_attention_batches(community, BACKFILL_ATTENTION_BATCH)
+            .await
+    }
+
+    #[cfg(test)]
+    pub(super) async fn backfill_thread_attention_for_test(
+        &self,
+        community: CommunityId,
+        batch_size: i64,
+    ) -> Result<AttentionBackfilled> {
+        self.backfill_thread_attention_batches(community, batch_size)
+            .await
+    }
+
+    async fn backfill_thread_attention_batches(
+        &self,
+        community: CommunityId,
+        batch_size: i64,
+    ) -> Result<AttentionBackfilled> {
+        let mut total = AttentionBackfilled::default();
+        let mut before: Option<(chrono::DateTime<chrono::Utc>, Vec<u8>)> = None;
+        let kinds = eligible();
+        let earns = earns_attention_sql("e.tags");
+        let build_sql = |cursor: &str| {
+            // scope-lint: manual: thread_metadata and events bind community_id = $1
+            format!(
+                "WITH page AS (SELECT community_id, event_created_at, event_id, depth, root_event_id, \
+                    attention_received_at FROM thread_metadata WHERE community_id = $1{cursor} \
+                    ORDER BY event_created_at DESC, event_id DESC LIMIT $2), \
+                 updated AS (UPDATE thread_metadata tm SET attention_received_at = CASE \
+                    WHEN u.depth >= 1 AND u.root_event_id IS NOT NULL AND e.id IS NOT NULL \
+                        AND e.deleted_at IS NULL AND e.kind = ANY($3) AND {earns} \
+                    THEN e.received_at ELSE '-infinity'::timestamptz END \
+                    FROM (SELECT * FROM page WHERE attention_received_at IS NULL) u \
+                    LEFT JOIN events e ON e.community_id = u.community_id \
+                        AND e.created_at = u.event_created_at AND e.id = u.event_id \
+                    WHERE tm.community_id = u.community_id AND tm.event_created_at = u.event_created_at \
+                        AND tm.event_id = u.event_id AND tm.attention_received_at IS NULL \
+                    RETURNING (tm.attention_received_at > '-infinity'::timestamptz) AS earning) \
+                 SELECT (SELECT count(*) FROM page) AS scanned, \
+                    (SELECT count(*) FROM updated) AS classified, \
+                    (SELECT count(*) FILTER (WHERE earning) FROM updated) AS earning, \
+                    (SELECT event_created_at FROM page ORDER BY event_created_at ASC, event_id ASC LIMIT 1) AS next_at, \
+                    (SELECT event_id FROM page ORDER BY event_created_at ASC, event_id ASC LIMIT 1) AS next_id"
+            )
+        };
+        let (first_sql, next_sql) = (
+            build_sql(""),
+            build_sql(" AND (event_created_at, event_id) < ($4, $5)"),
+        );
+        loop {
+            let sql = if before.is_some() {
+                &next_sql
+            } else {
+                &first_sql
+            };
+            let mut attempt = 1;
+            let row = loop {
+                let step = async {
+                    let mut tx = crate::begin_community_write_transaction(
+                        &self.pool,
+                        community,
+                        observability::WriterOperation::SubscriptionHistory,
+                    )
+                    .await?;
+                    sqlx::raw_sql(
+                        "SET LOCAL statement_timeout = '30000ms'; SET LOCAL lock_timeout = '5000ms'; SET LOCAL jit = off",
+                    )
+                    .execute(tx.conn())
+                    .await?;
+                    // scope-lint: manual: thread_metadata and events bind community_id = $1
+                    let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
+                        .bind(community.as_uuid())
+                        .bind(batch_size)
+                        .bind(&kinds);
+                    if let Some((at, id)) = &before {
+                        q = q.bind(*at).bind(id.as_slice());
+                    }
+                    let row = q.fetch_one(tx.conn()).await?;
+                    tx.commit().await?;
+                    Ok::<_, crate::DbError>(row)
+                }
+                .await;
+                match step {
+                    Ok(row) => break row,
+                    Err(e) if attempt < WARM_ATTEMPTS => {
+                        tracing::debug!(error_kind = %e.kind(), attempt, "thread attention backfill batch failed");
+                        tokio::time::sleep(std::time::Duration::from_millis(
+                            250 * u64::from(attempt),
+                        ))
+                        .await;
+                        attempt += 1;
+                    }
+                    Err(e) => return Err(e),
+                }
+            };
+            let scanned: i64 = row.try_get("scanned")?;
+            total.scanned += scanned as u64;
+            total.classified += row.try_get::<i64, _>("classified")? as u64;
+            total.earning += row.try_get::<i64, _>("earning")? as u64;
+            if scanned < batch_size {
+                break;
+            }
+            let next_at: Option<chrono::DateTime<chrono::Utc>> = row.try_get("next_at")?;
+            let next_id: Option<Vec<u8>> = row.try_get("next_id")?;
+            let Some(next) = next_at.zip(next_id) else {
+                break;
+            };
+            before = Some(next);
+        }
+        Ok(total)
     }
 
     /// Rebuild rows for [`Db::warm_activity`], a read's batch at a time, and
@@ -663,8 +805,8 @@ async fn fill_channels(
 
 /// The same for threads: the newest stored reply (or, when
 /// `skip_agents_only_threads` is on, the newest live attention-earning reply
-/// from `idx_thread_metadata_attention_received`, with a fallback to legacy
-/// pre-migration rows where `attention_received_at IS NULL`). A thread row
+/// from `idx_thread_metadata_attention_received`; pre-migration rows are
+/// classified ahead of time by [`Db::backfill_thread_attention`]). A thread row
 /// shows a reply as stored; edits are not applied to it.
 async fn fill_threads(
     conn: &mut PgConnection,
@@ -722,14 +864,11 @@ async fn fill_threads(
     let sql = format!(
         r#"INSERT INTO thread_heads AS h (community_id, root_id, channel_id, activity_at,
                 activity_id, activity_created_at, activity_pubkey, activity_text,
-                seen_at, filtered_verified_at, updated_at)
+                seen_at, filtered_verified_id, updated_at)
             SELECT $1, t.root, t.channel,
-                COALESCE(idx.received_at, leg.received_at),
-                COALESCE(idx.id, leg.id),
-                COALESCE(idx.created_at, leg.created_at),
-                COALESCE(idx.pubkey, leg.pubkey),
-                left(COALESCE(idx.content, leg.content), $5),
-                NULL::timestamptz, clock_timestamp(), clock_timestamp()
+                idx.received_at, idx.id, idx.created_at, idx.pubkey,
+                left(idx.content, $5),
+                NULL::timestamptz, COALESCE(idx.id, ''::bytea), clock_timestamp()
             FROM unnest($2::uuid[], $3::bytea[]) AS t(channel, root)
             LEFT JOIN LATERAL (
                 SELECT e.id, e.created_at, e.received_at, e.pubkey, e.content
@@ -741,21 +880,9 @@ async fn fill_threads(
                     AND e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
                 ORDER BY tm.attention_received_at DESC, tm.event_id ASC LIMIT 1
             ) idx ON true
-            LEFT JOIN LATERAL (
-                SELECT e.id, e.created_at, e.received_at, e.pubkey, e.content
-                FROM thread_metadata tm
-                JOIN events e ON e.community_id = $1 AND e.created_at = tm.event_created_at
-                    AND e.id = tm.event_id
-                WHERE idx.id IS NULL AND tm.community_id = $1 AND tm.root_event_id = t.root
-                    AND tm.attention_received_at IS NULL
-                    AND e.kind = ANY($4) AND e.deleted_at IS NULL AND e.channel_id = t.channel
-                    AND {earns}
-                ORDER BY e.received_at DESC, e.id ASC LIMIT 1
-            ) leg ON true
             WHERE EXISTS (SELECT 1 FROM channels c WHERE c.community_id = $1 AND c.id = t.channel)
             ORDER BY t.root
             {merge}"#,
-        earns = earns_attention_sql("e.tags"),
         merge = filtered_thread_merge_sql(None),
     );
     sqlx::query(sqlx::AssertSqlSafe(sql))

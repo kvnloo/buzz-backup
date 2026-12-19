@@ -3716,6 +3716,17 @@ async fn soft_delete_event(f: &Fixture, event: &Event) {
     .execute(&f.pool)
     .await
     .expect("soft delete event");
+    sqlx::query(
+        "UPDATE thread_metadata SET attention_received_at = '-infinity'::timestamptz \
+         WHERE community_id = $1 AND event_created_at = $2 AND event_id = $3 \
+           AND attention_received_at > '-infinity'::timestamptz",
+    )
+    .bind(f.community.as_uuid())
+    .bind(ts)
+    .bind(event.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("unindex deleted thread_metadata");
 }
 
 async fn store_quiet(f: &Fixture, author: &Keys, root: &Event, text: &str, offset: u64) -> Event {
@@ -3839,24 +3850,29 @@ async fn activity_skip_agents_only_threads_core_cases() {
 }
 
 /// Recursively inspect a Postgres `EXPLAIN (ANALYZE, FORMAT JSON)` plan tree.
+/// Counts both emitted rows and filtered/rechecked rows across all loops, and
+/// requires `idx_thread_metadata_attention_received` to actually execute.
 fn explain_stats(node: &serde_json::Value) -> (bool, bool, u64, bool) {
     let node_type = node["Node Type"].as_str().unwrap_or("");
     let relation = node["Relation Name"].as_str().unwrap_or("");
     let index = node["Index Name"].as_str().unwrap_or("");
     let loops = node["Actual Loops"].as_u64().unwrap_or(0);
     let rows = node["Actual Rows"].as_u64().unwrap_or(0) * loops;
-    let mut used_idx = index == "idx_thread_metadata_attention_received";
+    let filtered = (node["Rows Removed by Filter"].as_u64().unwrap_or(0)
+        + node["Rows Removed by Index Recheck"].as_u64().unwrap_or(0))
+        * loops;
+    let mut used_idx = loops > 0 && index == "idx_thread_metadata_attention_received";
     let mut bad_events = loops > 0
         && relation.starts_with("events")
         && matches!(node_type, "Seq Scan" | "Bitmap Heap Scan");
     let mut tm_rows = if relation == "thread_metadata" {
-        rows
+        rows + filtered
     } else {
         0
     };
     let mut bad_jsonb = node_type == "Function Scan"
         && node["Function Name"].as_str() == Some("jsonb_array_elements")
-        && rows > 1;
+        && (rows + filtered) > 2;
     if let Some(plans) = node["Plans"].as_array() {
         for child in plans {
             let (u, b, t, j) = explain_stats(child);
@@ -3947,16 +3963,78 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     assert!(row.unread && preview_text(&row) == Some("newer person reply"));
     assert_eq!(row.preview.as_ref().unwrap().id, p2.id.to_hex());
 
-    // Assert `filtered_verified_at` is stamped and EXPLAIN proves zero quiet-tail rescan.
-    let verified: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT filtered_verified_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    // Assert `filtered_verified_id` is bound to `p2`, seed realistic multi-community /
+    // multi-thread background rows + a 600-way arrival tie of earning replies, and
+    // verify EXPLAIN uses `idx_thread_metadata_attention_received` with zero filtered rows.
+    let verified: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
     )
     .bind(f.community.as_uuid())
     .bind(root.id.as_bytes().as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("filtered_verified_at");
-    assert!(verified.is_some());
+    .expect("filtered_verified_id");
+    assert_eq!(verified.as_deref(), Some(p2.id.as_bytes().as_slice()));
+
+    // Seed 4 background communities × 500 threads × 3 attention-earning replies (6,000
+    // indexed rows) so `idx_thread_metadata_attention_received` is wider than
+    // `idx_thread_metadata_root`, preventing spurious planner passes on a tiny DB.
+    sqlx::query(
+        "WITH comms AS (
+            SELECT c, gen_random_uuid() AS cid, gen_random_uuid() AS ch FROM generate_series(1, 4) c
+        ), ins_c AS (
+            INSERT INTO communities (id, host)
+            SELECT cid, 'bg-plan-' || cid::text || '.example' FROM comms
+        ), gen AS (
+            SELECT comms.cid, comms.ch, t, r,
+                decode('e' || to_hex(comms.c) || lpad(to_hex(t), 60, '0'), 'hex') AS root_id,
+                decode('f' || to_hex(comms.c) || lpad(to_hex(t * 10 + r), 60, '0'), 'hex') AS ev_id,
+                $1::timestamptz + make_interval(secs => r) AS ts
+            FROM comms, generate_series(1, 500) t, generate_series(1, 3) r
+        )
+        INSERT INTO thread_metadata (community_id, event_created_at, event_id, channel_id,
+            parent_event_id, parent_event_created_at, root_event_id, root_event_created_at,
+            depth, broadcast, attention_received_at)
+        SELECT cid, ts, ev_id, ch, root_id, $1::timestamptz, root_id, $1::timestamptz, 1, false, ts
+        FROM gen",
+    )
+    .bind(at(&p2))
+    .execute(&f.pool)
+    .await
+    .expect("seed background multi-community rows");
+
+    // 600-way arrival tie of attention-earning replies: lowest event_id wins and
+    // scalar ORDER BY ... LIMIT 1 reads 1 tuple with 0 filtered rows.
+    let tie_root = f.post(&f.me, "tie root", 5).await;
+    f.follow(&tie_root, Follow::Followed).await;
+    let tie_ts = at(&tie_root) + chrono::Duration::seconds(1);
+    let tie_received = chrono::Utc::now();
+    sqlx::query(
+        "WITH gen AS (
+            SELECT g, decode('ab' || lpad(to_hex(g), 62, '0'), 'hex') AS id
+            FROM generate_series(1, 600) g
+        ), ins_e AS (
+            INSERT INTO events (community_id, id, pubkey, created_at, kind, tags, content, sig, received_at, channel_id)
+            SELECT $1, id, $4, $3, 9, '[]'::jsonb, 'tie-' || g, $5, $8, $2 FROM gen
+        )
+        INSERT INTO thread_metadata (community_id, event_created_at, event_id, channel_id,
+            parent_event_id, parent_event_created_at, root_event_id, root_event_created_at,
+            depth, broadcast, attention_received_at)
+        SELECT $1, $3, id, $2, $6, $7, $6, $7, 1, false, $8 FROM gen",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.channel)
+    .bind(tie_ts)
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .bind(&[0u8; 64][..])
+    .bind(tie_root.id.as_bytes().as_slice())
+    .bind(at(&tie_root))
+    .bind(tie_received)
+    .execute(&f.pool)
+    .await
+    .expect("seed 600-way earning arrival tie");
+    let tie_row = f.row(&tie_root.id.to_hex()).await;
+    assert!(tie_row.unread && preview_text(&tie_row) == Some("tie-1"));
 
     sqlx::query("ANALYZE events, thread_metadata, thread_heads, personal_read_frontiers")
         .execute(&f.pool)
@@ -3989,12 +4067,12 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     let (used_idx, bad_events, tm_rows, bad_jsonb) = explain_stats(&plan[0]["Plan"]);
     assert!(
         used_idx,
-        "must use idx_thread_metadata_attention_received: {plan}"
+        "must execute idx_thread_metadata_attention_received: {plan}"
     );
     assert!(!bad_events, "must not Seq/Bitmap scan events: {plan}");
     assert!(
-        tm_rows <= 1,
-        "scanned {tm_rows} thread_metadata rows on 600-quiet tail: {plan}"
+        tm_rows <= 2,
+        "touched {tm_rows} thread_metadata rows (including filtered) across 600-quiet + 600-tie threads: {plan}"
     );
     assert!(
         !bad_jsonb,
@@ -4176,7 +4254,7 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     .is_empty());
     drop(conn);
 
-    // 3. Staged earning reply deleted before flush (flag ON) clears `filtered_verified_at`.
+    // 3. Staged earning reply deleted before flush (flag ON) clears `filtered_verified_id`.
     let batch_root = f.post(&f.me, "batch delete root", 30).await;
     let base = f.reply(&f.other, &batch_root, "base read", 31).await;
     f.mark_through(Some(&batch_root), &base).await;
@@ -4203,14 +4281,14 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
         },
     )
     .await;
-    let verified: Option<DateTime<chrono::Utc>> = sqlx::query_scalar(
-        "SELECT filtered_verified_at FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    let verified: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
     )
     .bind(f.community.as_uuid())
     .bind(batch_root.id.as_bytes().as_slice())
     .fetch_one(&f.pool)
     .await
-    .expect("filtered_verified_at");
+    .expect("filtered_verified_id");
     assert!(verified.is_none());
     let row = f.row(&batch_root.id.to_hex()).await;
     assert!(row.unread && preview_text(&row) == Some("older live in batch"));
@@ -4232,18 +4310,43 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     assert!(rb_restored.unread && preview_text(&rb_restored) == Some("rb older quiet"));
 }
 
-/// P1 #1 regression: rollout OFF → ON repairs `thread_heads` past engagement
-/// rank 512 (35-day-old followed thread with pre-migration `attention_received_at
-/// IS NULL` rows, and freshly followed thread with `engaged_at = epoch 0`).
+/// Rollout & lifecycle regressions:
+/// - P1 #1 (round 1): OFF → ON repairs `thread_heads` past engagement rank 512
+///   and freshly followed threads (`engaged_at = epoch 0`).
+/// - P1 #1 (round 2): mixed-version rolling deploy (new pod P1 indexed, old pod
+///   P2 `NULL`, new pod P3 indexed) drained by resumable multi-batch
+///   `backfill_thread_attention` recovers unread P2 when P3 is deleted.
+/// - P1 #2 (round 2): ON → OFF → ON re-enable repairs previously verified
+///   threads past engagement rank 512 after off-mode writes leave `seen_at = NULL`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows() {
     let f = fixture().await;
     f.list().await;
 
-    let old_root = f.post(&f.me, "rank 520 root", 1).await;
-    let old_p1 = f.reply(&f.other, &old_root, "legacy person reply", 2).await;
-    store_quiet(&f, &f.other, &old_root, "quiet head on old", 3).await;
+    // Mixed-version rolling deploy: new pod writes read P1 (indexed), old pod
+    // writes unread P2 (NULL), new pod writes P3 (indexed).
+    let mixed_root = f.post(&f.me, "mixed version root", 1).await;
+    let mp1 = f.reply(&f.other, &mixed_root, "new pod read P1", 2).await;
+    f.mark_through(Some(&mixed_root), &mp1).await;
+    let mp2 = f.reply(&f.other, &mixed_root, "old pod unread P2", 3).await;
+    sqlx::query(
+        "UPDATE thread_metadata SET attention_received_at = NULL \
+         WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(mp2.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("simulate old pod NULL row");
+    let mp3 = f.reply(&f.other, &mixed_root, "new pod P3", 4).await;
+
+    // Pre-migration thread aged past rank 512 (35 days old, NULL rows).
+    let old_root = f.post(&f.me, "rank 520 root", 10).await;
+    let old_p1 = f
+        .reply(&f.other, &old_root, "legacy person reply", 11)
+        .await;
+    store_quiet(&f, &f.other, &old_root, "quiet head on old", 12).await;
     f.follow(&old_root, Follow::Followed).await;
     sqlx::query(
         "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
@@ -4266,9 +4369,9 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     .await
     .expect("simulate pre-migration rows");
 
-    let fresh_root = f.post(&f.other, "fresh followed root", 4).await;
+    let fresh_root = f.post(&f.other, "fresh followed root", 14).await;
     f.follow(&fresh_root, Follow::Followed).await;
-    store_quiet(&f, &f.other, &fresh_root, "quiet on fresh followed", 5).await;
+    store_quiet(&f, &f.other, &fresh_root, "quiet on fresh followed", 15).await;
 
     let now_ts = chrono::Utc::now();
     sqlx::query(
@@ -4291,7 +4394,21 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     .expect("seed 520 engaged threads");
     let _ = f.list().await;
 
-    let _guard = SkipAgentsOnlyGuard::enable();
+    // Resumable multi-batch backfill drains all NULL rows before enabling.
+    let first =
+        f.db.backfill_thread_attention_for_test(f.community, 2)
+            .await
+            .expect("backfill");
+    assert_eq!(first.classified, 3, "mp2 + old_p1 + quiet head on old");
+    assert_eq!(first.earning, 2, "mp2 + old_p1 earn attention");
+    let second =
+        f.db.backfill_thread_attention_for_test(f.community, 2)
+            .await
+            .expect("idempotent rerun");
+    assert_eq!(second.classified, 0);
+    assert_eq!(second.earning, 0);
+
+    let guard = SkipAgentsOnlyGuard::enable();
     let page = f.list().await;
     let old_row = page
         .rows
@@ -4301,4 +4418,32 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     assert!(old_row.unread && preview_text(old_row) == Some("legacy person reply"));
     assert_eq!(old_row.preview.as_ref().unwrap().id, old_p1.id.to_hex());
     assert!(page.rows.iter().all(|r| r.id != fresh_root.id.to_hex()));
+
+    // Deleting P3 on the mixed-version thread recovers unread P2, not read P1.
+    soft_delete_event(&f, &mp3).await;
+    let mixed_row = f.row(&mixed_root.id.to_hex()).await;
+    assert!(mixed_row.unread && preview_text(&mixed_row) == Some("old pod unread P2"));
+    assert_eq!(mixed_row.preview.as_ref().unwrap().id, mp2.id.to_hex());
+
+    // P1 #2: ON → OFF → ON past rank 512. `old_root` is now verified in filtered
+    // mode with `seen_at = NULL`. Switch OFF, write an unread person reply then
+    // a quiet reply (off-mode writer keeps `seen_at = NULL` and overwrites head),
+    // switch back ON, and confirm a list read repairs `old_root`.
+    drop(guard);
+    let off_person = f
+        .reply(&f.other, &old_root, "off-mode unread person", 20)
+        .await;
+    store_quiet(&f, &f.other, &old_root, "off-mode quiet on top", 21).await;
+    let _guard2 = SkipAgentsOnlyGuard::enable();
+    let page2 = f.list().await;
+    let repaired = page2
+        .rows
+        .iter()
+        .find(|r| r.id == old_root.id.to_hex())
+        .expect("repaired rank-520 after ON->OFF->ON");
+    assert!(repaired.unread && preview_text(repaired) == Some("off-mode unread person"));
+    assert_eq!(
+        repaired.preview.as_ref().unwrap().id,
+        off_person.id.to_hex()
+    );
 }

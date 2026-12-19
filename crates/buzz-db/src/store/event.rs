@@ -2380,8 +2380,8 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
                             (community_id, event_created_at, event_id, channel_id,
                              parent_event_id, parent_event_created_at,
                              root_event_id, root_event_created_at,
-                             depth, broadcast)
-                        VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false)
+                             depth, broadcast, attention_received_at)
+                        VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false, '-infinity'::timestamptz)
                         ON CONFLICT DO NOTHING
                         "#,
                     )
@@ -2403,8 +2403,8 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
                                     (community_id, event_created_at, event_id, channel_id,
                                      parent_event_id, parent_event_created_at,
                                      root_event_id, root_event_created_at,
-                                     depth, broadcast)
-                                VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false)
+                                     depth, broadcast, attention_received_at)
+                                VALUES ($1, $2, $3, $4, NULL, NULL, NULL, NULL, 0, false, '-infinity'::timestamptz)
                                 ON CONFLICT DO NOTHING
                                 "#,
                             )
