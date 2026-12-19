@@ -823,7 +823,7 @@ async fn insert_imported_events_batch_tx(
             $11::int8[]
         ) AS u(id, pubkey, created_at, kind, tags, content, sig, d_tag, not_before)
         ON CONFLICT DO NOTHING
-        RETURNING id, created_at
+        RETURNING id, created_at, received_at
         "#,
     )
     .bind(community_id.as_uuid())
@@ -840,14 +840,16 @@ async fn insert_imported_events_batch_tx(
     .fetch_all(tx.conn())
     .await?;
 
-    let mut inserted_set: HashSet<[u8; 32]> = HashSet::with_capacity(inserted_rows.len());
+    let mut inserted_received: HashMap<[u8; 32], DateTime<Utc>> =
+        HashMap::with_capacity(inserted_rows.len());
     let mut inserted_ids: Vec<Vec<u8>> = Vec::with_capacity(inserted_rows.len());
     let mut inserted_created_ats: Vec<DateTime<Utc>> = Vec::with_capacity(inserted_rows.len());
     for row in inserted_rows {
         let id_vec: Vec<u8> = row.try_get("id")?;
         let ts: DateTime<Utc> = row.try_get("created_at")?;
+        let received_at: DateTime<Utc> = row.try_get("received_at")?;
         if let Ok(arr) = <[u8; 32]>::try_from(id_vec.as_slice()) {
-            inserted_set.insert(arr);
+            inserted_received.insert(arr, received_at);
         }
         inserted_ids.push(id_vec);
         inserted_created_ats.push(ts);
@@ -898,6 +900,7 @@ async fn insert_imported_events_batch_tx(
     let mut tm_root_ts: Vec<Option<DateTime<Utc>>> = Vec::new();
     let mut tm_depths: Vec<i32> = Vec::new();
     let mut tm_broadcasts: Vec<bool> = Vec::new();
+    let mut tm_attention_received_ats: Vec<Option<DateTime<Utc>>> = Vec::new();
 
     // Candidate root/parent placeholder rows (`depth = 0`) that must exist
     // before counter updates.
@@ -910,10 +913,16 @@ async fn insert_imported_events_batch_tx(
             continue;
         };
         let id_arr = item.event.id.to_bytes();
-        if !inserted_set.contains(&id_arr) {
+        let Some(&received_at) = inserted_received.get(&id_arr) else {
             continue;
-        }
+        };
         let created_at = created_ats[idx];
+        let attention_received_at = (meta.depth >= 1
+            && meta.root_event_id.is_some()
+            && crate::store::personal_read::ELIGIBLE_KINDS
+                .contains(&(u32::from(item.event.kind.as_u16()) as i32))
+            && buzz_core::attention::earns_attention(&item.event))
+        .then_some(received_at);
         tm_event_ts.push(created_at);
         tm_event_ids.push(id_arr.to_vec());
         tm_parent_ids.push(meta.parent_event_id.clone());
@@ -922,6 +931,7 @@ async fn insert_imported_events_batch_tx(
         tm_root_ts.push(meta.root_event_created_at);
         tm_depths.push(meta.depth);
         tm_broadcasts.push(meta.broadcast);
+        tm_attention_received_ats.push(attention_received_at);
         reply_meta_by_id.insert(id_arr, (meta, created_at));
 
         if let Some(pid) = meta.parent_event_id.as_deref() {
@@ -950,13 +960,13 @@ async fn insert_imported_events_batch_tx(
                 community_id, event_created_at, event_id, channel_id,
                 parent_event_id, parent_event_created_at,
                 root_event_id, root_event_created_at,
-                depth, broadcast
+                depth, broadcast, attention_received_at
             )
             SELECT
                 $1, u.event_created_at, u.event_id, $2,
                 u.parent_event_id, u.parent_event_created_at,
                 u.root_event_id, u.root_event_created_at,
-                u.depth, u.broadcast
+                u.depth, u.broadcast, COALESCE(u.attention_received_at, '-infinity'::timestamptz)
             FROM UNNEST(
                 $3::timestamptz[],
                 $4::bytea[],
@@ -965,12 +975,13 @@ async fn insert_imported_events_batch_tx(
                 $7::bytea[],
                 $8::timestamptz[],
                 $9::int4[],
-                $10::bool[]
+                $10::bool[],
+                $11::timestamptz[]
             ) AS u(
                 event_created_at, event_id,
                 parent_event_id, parent_event_created_at,
                 root_event_id, root_event_created_at,
-                depth, broadcast
+                depth, broadcast, attention_received_at
             )
             ON CONFLICT DO NOTHING
             RETURNING event_id
@@ -986,6 +997,7 @@ async fn insert_imported_events_batch_tx(
         .bind(&tm_root_ts)
         .bind(&tm_depths)
         .bind(&tm_broadcasts)
+        .bind(&tm_attention_received_ats)
         .fetch_all(tx.conn())
         .await?;
 

@@ -542,6 +542,19 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
         crate::search_outbox::enqueue_in_transaction(tx, event_id, created_at, kind).await?;
         sqlx::query("UPDATE artifact_heads SET modified_at=clock_timestamp() WHERE community_id=$1 AND artifact_id=(SELECT artifact_id FROM artifact_revisions WHERE community_id=$1 AND event_id=$2) AND event_id=$2")
             .bind(community_id.as_uuid()).bind(event_id).execute(tx.conn()).await?;
+        if root_event_id.is_some() {
+            sqlx::query(
+                "UPDATE thread_metadata \
+                 SET attention_received_at = '-infinity'::timestamptz \
+                 WHERE community_id = $1 AND event_created_at = $2 AND event_id = $3 \
+                   AND attention_received_at > '-infinity'::timestamptz",
+            )
+            .bind(community_id.as_uuid())
+            .bind(created_at)
+            .bind(event_id)
+            .execute(tx.conn())
+            .await?;
+        }
         if let Some(pid) = parent_event_id {
             sqlx::query(
                 "UPDATE thread_metadata \

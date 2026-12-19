@@ -1593,6 +1593,7 @@ mod postgres_tests {
             "media_backfill_requests",
             "channel_heads",
             "thread_heads",
+            "thread_metadata",
             "personal_read_accounts",
             "personal_read_frontiers",
             "event_mentions",
