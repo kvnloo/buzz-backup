@@ -16,6 +16,13 @@ use crate::{
 /// Most rows one read may name.
 const MAX_NAMED: usize = 200;
 
+/// Whether a row's unread counts toward the totals: not in an archived
+/// channel, nor in a DM the person hid. The rows are still listed, as their
+/// sidebars may still show them; only the badge leaves them out. Reads the
+/// `c` and `cm` rows every query below already joins, so it costs nothing.
+const COUNTED: &str = "(c.archived_at IS NULL \
+    AND (c.channel_type::text <> 'dm' OR cm.hidden_at IS NULL))";
+
 // scope-lint: manual: event_mentions, cm, c, e, f all bind community_id = $1; legacy adds a constant type list
 /// The person's unread mentions, from their newest mentions since their
 /// floor. Stops counting one past the largest total reported.
@@ -41,11 +48,12 @@ fn unread_mentions_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = m.channel_id AND f.root_id = COALESCE(m.root_id, ''::bytea)
     WHERE m.received_at > COALESCE(f.through_timestamp, '-infinity') AND m.read_at IS NULL
-        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns}
+        AND e.deleted_at IS NULL AND e.pubkey <> $2 AND {earns} AND {counted}
     LIMIT $18
 ) unread"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         earns = earns_attention_sql("e.tags"),
+        counted = COUNTED,
     )
 }
 
@@ -89,7 +97,7 @@ fn conversations_sql() -> String {
                     OR (e.id IS NOT NULL AND h.head_pubkey <> $2 AND h.head_received_at >
                         GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                             COALESCE($4::timestamptz, 'infinity')))) AS unread,
-                COALESCE(f.state, 'default') AS state, {anchor}
+                COALESCE(f.state, 'default') AS state, {counted} AS counted, {anchor}
             FROM channel_members cm
             JOIN channels c ON c.community_id = cm.community_id AND c.id = cm.channel_id
             LEFT JOIN channel_heads h ON h.community_id = c.community_id AND h.channel_id = c.id
@@ -106,6 +114,7 @@ fn conversations_sql() -> String {
                 AND ($16::uuid[] IS NULL OR c.id = ANY($16))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        counted = COUNTED,
     )
 }
 
@@ -126,7 +135,7 @@ fn threads_sql() -> String {
                 AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
                     GREATEST(COALESCE(f.through_timestamp, '-infinity'),
                         COALESCE($4::timestamptz, 'infinity')))) AS unread,
-        f.state, {anchor}
+        f.state, {counted} AS counted, {anchor}
     FROM personal_read_frontiers f
     JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
         AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
@@ -142,6 +151,7 @@ fn threads_sql() -> String {
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        counted = COUNTED,
     )
 }
 
@@ -235,7 +245,9 @@ fn mentioned_since_sql() -> String {
 /// the person changed their own row; a thread, the last two. A post moves its
 /// author's read position without their counter, and an `audience=agents` post
 /// does not move the shared row, so a read position moved to a message that
-/// arrived since the marker reports it too. Only channels of the types the
+/// arrived since the marker reports it too. Archiving a channel or hiding a
+/// DM changes only what the totals count, so either reports its conversation
+/// whatever `kinds` asks for: the read then recounts. Only channels of the types the
 /// list shows, so a busy system channel doesn't make every member recount,
 /// and a thread only in a conversation the person is still in, as the list
 /// shows it.
@@ -250,8 +262,8 @@ fn changed_sql() -> String {
     LEFT JOIN personal_read_frontiers f ON f.community_id = $1 AND f.actor = $2
         AND f.channel_id = cm.channel_id AND f.root_id = ''::bytea
     WHERE cm.community_id = $1 AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
-        AND (cm.sync_modified_at >= $4 OR ($6 AND (h.updated_at >= $4 OR f.seq > $3
-            OR f.through_timestamp >= $4)))
+        AND (cm.sync_modified_at >= $4 OR c.archived_at >= $4 OR cm.hidden_at >= $4
+            OR ($6 AND (h.updated_at >= $4 OR f.seq > $3 OR f.through_timestamp >= $4)))
     LIMIT $5)
     UNION ALL
     (SELECT f.channel_id, f.root_id, false AS joined
@@ -293,7 +305,8 @@ fn select_sql(base: &str, rank: u8) -> String {
 // scope-lint: manual: wraps conversations_sql, threads_sql or mentions_sql, each filtered on community_id = $1
 fn totals_sql(base: &str) -> String {
     format!(
-        "SELECT q.kind, count(*) FILTER (WHERE q.unread) AS unread FROM ({base}) q GROUP BY q.kind"
+        "SELECT q.kind, count(*) FILTER (WHERE q.unread AND q.counted) AS unread \
+            FROM ({base}) q GROUP BY q.kind"
     )
 }
 
