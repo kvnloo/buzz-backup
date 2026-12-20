@@ -917,12 +917,12 @@ async fn insert_imported_events_batch_tx(
             continue;
         };
         let created_at = created_ats[idx];
-        let attention_received_at = (meta.depth >= 1
-            && meta.root_event_id.is_some()
-            && crate::store::personal_read::ELIGIBLE_KINDS
-                .contains(&(u32::from(item.event.kind.as_u16()) as i32))
-            && buzz_core::attention::earns_attention(&item.event))
-        .then_some(received_at);
+        let attention_received_at = crate::store::activity::thread_attention_received_at(
+            &item.event,
+            meta.depth,
+            meta.root_event_id.is_some(),
+            received_at,
+        );
         tm_event_ts.push(created_at);
         tm_event_ids.push(id_arr.to_vec());
         tm_parent_ids.push(meta.parent_event_id.clone());

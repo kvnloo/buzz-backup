@@ -2281,23 +2281,22 @@ mod tests {
         }
     }
 
-    #[test]
-    fn read_state_signal_needs_v1_and_its_own_flag() {
+    fn assert_v1_subflag(key: &str, read: impl Fn(&Config) -> bool) {
         let _guards = env_guards();
-        const KEYS: [&str; 2] = ["BUZZ_V1_ENABLED", "BUZZ_V1_READ_STATE_SIGNAL_ENABLED"];
-        let previous = KEYS.map(std::env::var_os);
+        let keys = ["BUZZ_V1_ENABLED", key];
+        let previous = keys.map(std::env::var_os);
         let cases = [
             (None, None),
             (Some("true"), None),
             (None, Some("true")),
             (Some("true"), Some("true")),
         ];
-        let enabled = cases.map(|(v1, signal): (Option<&str>, Option<&str>)| {
-            set_or_remove(KEYS[0], v1);
-            set_or_remove(KEYS[1], signal);
-            Config::from_env().map(|config| config.buzz_v1_read_state_signal_enabled)
+        let enabled = cases.map(|(v1, subflag): (Option<&str>, Option<&str>)| {
+            set_or_remove(keys[0], v1);
+            set_or_remove(keys[1], subflag);
+            Config::from_env().map(|config| read(&config))
         });
-        for (key, value) in KEYS.into_iter().zip(previous) {
+        for (key, value) in keys.into_iter().zip(previous) {
             set_or_remove(key, value);
         }
         let enabled = enabled.map(|result| result.expect("config parses"));
@@ -2305,29 +2304,17 @@ mod tests {
     }
 
     #[test]
-    fn skip_agents_only_threads_needs_v1_and_its_own_flag() {
-        let _guards = env_guards();
-        const KEYS: [&str; 2] = [
-            "BUZZ_V1_ENABLED",
-            "BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED",
-        ];
-        let previous = KEYS.map(std::env::var_os);
-        let cases = [
-            (None, None),
-            (Some("true"), None),
-            (None, Some("true")),
-            (Some("true"), Some("true")),
-        ];
-        let enabled = cases.map(|(v1, skip): (Option<&str>, Option<&str>)| {
-            set_or_remove(KEYS[0], v1);
-            set_or_remove(KEYS[1], skip);
-            Config::from_env().map(|config| config.buzz_v1_skip_agents_only_threads_enabled)
+    fn read_state_signal_needs_v1_and_its_own_flag() {
+        assert_v1_subflag("BUZZ_V1_READ_STATE_SIGNAL_ENABLED", |c| {
+            c.buzz_v1_read_state_signal_enabled
         });
-        for (key, value) in KEYS.into_iter().zip(previous) {
-            set_or_remove(key, value);
-        }
-        let enabled = enabled.map(|result| result.expect("config parses"));
-        assert_eq!(enabled, [false, false, false, true]);
+    }
+
+    #[test]
+    fn skip_agents_only_threads_needs_v1_and_its_own_flag() {
+        assert_v1_subflag("BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED", |c| {
+            c.buzz_v1_skip_agents_only_threads_enabled
+        });
     }
 
     #[test]

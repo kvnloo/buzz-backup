@@ -3704,29 +3704,70 @@ impl Drop for SkipAgentsOnlyGuard {
     }
 }
 
-async fn soft_delete_event(f: &Fixture, event: &Event) {
-    let ts = DateTime::from_timestamp(event.created_at.as_secs() as i64, 0).expect("timestamp");
-    sqlx::query(
-        "UPDATE events SET deleted_at = now() \
-         WHERE community_id = $1 AND created_at = $2 AND id = $3",
+async fn soft_delete_reply(f: &Fixture, root: &Event, reply: &Event) {
+    assert!(
+        crate::store::event_deletion::soft_delete_event_and_update_thread(
+            &f.pool,
+            f.community,
+            reply.id.as_bytes(),
+            Some(root.id.as_bytes()),
+            Some(root.id.as_bytes()),
+        )
+        .await
+        .expect("soft delete reply"),
+        "reply must be deleted"
+    );
+}
+
+async fn filtered_verified_id(f: &Fixture, root: &Event) -> Option<Vec<u8>> {
+    sqlx::query_scalar(
+        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
     )
     .bind(f.community.as_uuid())
-    .bind(ts)
-    .bind(event.id.as_bytes().as_slice())
-    .execute(&f.pool)
+    .bind(root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
     .await
-    .expect("soft delete event");
+    .expect("filtered_verified_id")
+}
+
+async fn age_thread_engagement(f: &Fixture, root: &Event, days: i32) {
     sqlx::query(
-        "UPDATE thread_metadata SET attention_received_at = '-infinity'::timestamptz \
-         WHERE community_id = $1 AND event_created_at = $2 AND event_id = $3 \
-           AND attention_received_at IS DISTINCT FROM '-infinity'::timestamptz",
+        "UPDATE personal_read_frontiers \
+         SET engaged_at = now() - make_interval(days => $5) \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
     )
     .bind(f.community.as_uuid())
-    .bind(ts)
-    .bind(event.id.as_bytes().as_slice())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(root.id.as_bytes().as_slice())
+    .bind(days)
     .execute(&f.pool)
     .await
-    .expect("unindex deleted thread_metadata");
+    .expect("age thread engagement");
+}
+
+async fn seed_engaged_threads(f: &Fixture, prefix: &str, count: i64) {
+    let now_ts = chrono::Utc::now();
+    sqlx::query(
+        "WITH gen AS (
+            SELECT g, decode($5 || lpad(to_hex(g), 62, '0'), 'hex') AS root_id
+            FROM generate_series(1, $6) AS g
+        ), ins_f AS (
+            INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, state, engaged_at)
+            SELECT $1, $2, $3, root_id, 'default', $4 - make_interval(secs => g) FROM gen
+        )
+        INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at)
+        SELECT $1, root_id, $3, $4, $4 FROM gen",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(now_ts)
+    .bind(prefix)
+    .bind(count)
+    .execute(&f.pool)
+    .await
+    .expect("seed engaged threads");
 }
 
 async fn store_quiet(f: &Fixture, author: &Keys, root: &Event, text: &str, offset: u64) -> Event {
@@ -3736,10 +3777,12 @@ async fn store_quiet(f: &Fixture, author: &Keys, root: &Event, text: &str, offse
     ev
 }
 
-/// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`:
-/// - Off: agents-only reply still previews and marks a thread unread.
-/// - On: only agents; agents→person; person→agents (read & unread); self;
-///   reader's own agent (NIP-OA); and manual unread flag.
+/// Core behavior of `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`:
+/// - Off: agents-only replies still preview and mark a thread unread.
+/// - On: agents-only threads stay unlisted; person replies after quiet ones
+///   surface and preview; quiet replies after read or unread person replies
+///   leave state and preview alone; self replies and NIP-OA own-agent replies
+///   follow the same rule; manual unread survives quiet replies.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_core_cases() {
@@ -3758,7 +3801,7 @@ async fn activity_skip_agents_only_threads_core_cases() {
     let _guard = SkipAgentsOnlyGuard::enable();
     f.mark_through(Some(&off_root), &off_quiet).await;
 
-    // 1. Only agents replied on a followed thread → unlisted, totals.thread = 0.
+    // 1. Only agents replied on a followed thread: unlisted, totals.thread = 0.
     let only_agents = f.post(&f.me, "only agents root", 10).await;
     f.follow(&only_agents, Follow::Followed).await;
     store_quiet(&f, &f.other, &only_agents, "agent chatter 1", 11).await;
@@ -3766,20 +3809,20 @@ async fn activity_skip_agents_only_threads_core_cases() {
     assert!(!page.rows.iter().any(|r| r.id == only_agents.id.to_hex()));
     assert_eq!(page.totals.expect("totals").thread, 0);
 
-    // 2. Agents then person → listed, unread, previews person.
+    // 2. Agents then person: listed, unread, previews person.
     let p_after = f.reply(&f.other, &only_agents, "human follow-up", 12).await;
     let row = f.row(&only_agents.id.to_hex()).await;
     assert!(row.unread && preview_text(&row) == Some("human follow-up"));
     assert_eq!(row.preview.as_ref().unwrap().id, p_after.id.to_hex());
     f.mark_through(Some(&only_agents), &p_after).await;
 
-    // 3a. Person (read) then agents → stays read, keeps preview.
+    // 3a. Person (read) then agents: stays read, keeps preview.
     store_quiet(&f, &f.other, &only_agents, "quiet after read", 13).await;
     let row = f.row(&only_agents.id.to_hex()).await;
     assert!(!row.unread && preview_text(&row) == Some("human follow-up"));
     assert_eq!(f.list().await.totals.expect("totals").thread, 0);
 
-    // 3b. Person (unread) then agents → stays unread, keeps preview.
+    // 3b. Person (unread) then agents: stays unread, keeps preview.
     let unread_root = f.post(&f.me, "person then agents unread", 20).await;
     let p_unread = f.reply(&f.other, &unread_root, "real unread", 21).await;
     store_quiet(&f, &f.other, &unread_root, "quiet after unread", 22).await;
@@ -3939,8 +3982,8 @@ async fn drop_thread_head(f: &Fixture, root: &Event) {
         .expect("drop thread_heads");
 }
 
-/// Regression tests for quiet tails, EXPLAIN zero-rescan work, >8,704 quiet
-/// replies (P1 #3), arrival/signed-time skew (P1 #2, P2 #4), and deletions.
+/// Regression tests for quiet tails, EXPLAIN index-only probe work, deep
+/// (>8,704) quiet tails, arrival vs. signed-time skew, and deletions.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
@@ -3966,15 +4009,10 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     // Assert `filtered_verified_id` is bound to `p2`, seed realistic multi-community /
     // multi-thread background rows + a 600-way arrival tie of earning replies, and
     // verify EXPLAIN uses `idx_thread_metadata_attention_received` with zero filtered rows.
-    let verified: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(root.id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
-    .await
-    .expect("filtered_verified_id");
-    assert_eq!(verified.as_deref(), Some(p2.id.as_bytes().as_slice()));
+    assert_eq!(
+        filtered_verified_id(&f, &root).await.as_deref(),
+        Some(p2.id.as_bytes().as_slice())
+    );
 
     // Seed 4 background communities × 500 threads × 3 attention-earning replies (6,000
     // indexed rows) so `idx_thread_metadata_attention_received` is wider than
@@ -4081,7 +4119,7 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     drop(conn);
 
     // Delete `p2` under 600 quiet replies + cold rebuild both recover `p1`.
-    soft_delete_event(&f, &p2).await;
+    soft_delete_reply(&f, &root, &p2).await;
     let row = f.row(&root.id.to_hex()).await;
     assert!(row.unread && preview_text(&row) == Some("older person reply"));
     assert_eq!(row.preview.as_ref().unwrap().id, p1.id.to_hex());
@@ -4089,8 +4127,8 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     let row = f.row(&root.id.to_hex()).await;
     assert!(row.unread && preview_text(&row) == Some("older person reply"));
 
-    // P1 #2, P1 #3 (>8,704 quiet replies), P2 #4 (±900s skew): later-arriving
-    // slower-clock reply wins over read fast-clock reply even under 9,000 quiet replies.
+    // Deep quiet tail (9,000 replies) with signed-time skew: a later-arriving
+    // slower-clock reply beats a read fast-clock reply and marks the thread unread.
     let skew_root = f.post(&f.me, "skew root", 200).await;
     let p_read = f.reply(&f.other, &skew_root, "read fast clock", 800).await;
     f.mark_through(Some(&skew_root), &p_read).await;
@@ -4099,14 +4137,6 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
         .await;
     let base_ts = DateTime::from_timestamp(f.base as i64 + 801, 0).expect("ts");
     bulk_insert_quiet(&f, &skew_root, "aa", 9_000, base_ts, 0, 0).await;
-    assert_eq!(
-        f.intent(ReadIntent::MarkUnread {
-            target: f.target(Some(&skew_root)),
-            message_id: None,
-        })
-        .await,
-        IntentOutcome::Applied
-    );
     drop_thread_head(&f, &skew_root).await;
     let skew_row = f.row(&skew_root.id.to_hex()).await;
     assert!(skew_row.unread && preview_text(&skew_row) == Some("unread slow clock"));
@@ -4120,7 +4150,7 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
     store_quiet(&f, &f.other, &s_root, "quiet on top", 103).await;
     let marker = f.list().await.marker.expect("marker");
     f.quiet().await;
-    soft_delete_event(&f, &s_unread).await;
+    soft_delete_reply(&f, &s_root, &s_unread).await;
     let delta = f
         .read(&Query {
             kinds: vec![RowKind::Thread],
@@ -4136,7 +4166,7 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
 
     let marker = delta.marker.expect("marker");
     f.quiet().await;
-    soft_delete_event(&f, &s_read).await;
+    soft_delete_reply(&f, &s_root, &s_read).await;
     let delta = f
         .read(&Query {
             kinds: vec![RowKind::Thread],
@@ -4149,16 +4179,15 @@ async fn activity_skip_agents_only_threads_deep_quiet_tail_and_deletion() {
         .any(|r| r.kind == RowKind::Thread && r.id == s_root.id.to_hex()));
 }
 
-/// Regression test for lost writes, edits/non-eligible threaded events (P2 #6),
-/// staged deletes flag-on vs flag-off (P2 #7), late-commit gap, and ON↔OFF
-/// toggle parity (P2 #8).
+/// Regression test for lost writes, threaded edits and non-eligible events,
+/// staged deletes (setting off vs. on), and toggling the setting off and on.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle() {
     let f = fixture().await;
     f.list().await;
 
-    // 0. P2 #7: Flag OFF staged-delete parity (preserves `seen_at`, leaves `updated_at`).
+    // 0. Flag OFF staged-delete parity: preserves `seen_at` and `updated_at`.
     let off_root = f.post(&f.me, "off staged delete", 1).await;
     f.reply(&f.other, &off_root, "off base", 2).await;
     f.list().await;
@@ -4182,7 +4211,7 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     let off_del = f.event(&f.other, 9, "off deleted", 5, vec![]);
     f.insert(&off_del, f.channel, Some((&off_root, false)))
         .await;
-    soft_delete_event(&f, &off_del).await;
+    soft_delete_reply(&f, &off_root, &off_del).await;
     set_writer_enabled(true);
     writer::write_late_for_test(
         &f.pool,
@@ -4199,7 +4228,7 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     assert!(seen_after.is_some());
     assert_eq!(updated_after, updated_before);
 
-    // 1. Toggle OFF → ON repairs existing agents-only head; warm_activity is idempotent.
+    // 1. Toggling OFF to ON repairs existing agents-only head; warm_activity is idempotent.
     let toggle_root = f.post(&f.me, "toggle root", 10).await;
     let toggle_person = f.reply(&f.other, &toggle_root, "before toggle", 11).await;
     f.mark_through(Some(&toggle_root), &toggle_person).await;
@@ -4217,8 +4246,8 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
         0
     );
 
-    // 2. P2 #6 + lost write + late-commit gap: lost ordinary reply `p1` before
-    //    quiet reply, threaded edit (40003), and non-eligible event (40007).
+    // 2. Lost ordinary reply `p1` before a quiet reply, threaded edit (40003),
+    //    and non-eligible event (40007) still repairs on read.
     let lost_root = f.post(&f.me, "lost write root", 20).await;
     let p0 = f.reply(&f.other, &lost_root, "p0 read", 21).await;
     f.mark_through(Some(&lost_root), &p0).await;
@@ -4265,7 +4294,7 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     let newer_deleted = f.event(&f.other, 9, "newer deleted", 33, vec![]);
     f.insert(&newer_deleted, f.channel, Some((&batch_root, false)))
         .await;
-    soft_delete_event(&f, &newer_deleted).await;
+    soft_delete_reply(&f, &batch_root, &newer_deleted).await;
     set_writer_enabled(true);
     writer::write_late_for_test(
         &f.pool,
@@ -4281,27 +4310,19 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
         },
     )
     .await;
-    let verified: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(batch_root.id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
-    .await
-    .expect("filtered_verified_id");
-    assert!(verified.is_none());
+    assert!(filtered_verified_id(&f, &batch_root).await.is_none());
     let row = f.row(&batch_root.id.to_hex()).await;
     assert!(row.unread && preview_text(&row) == Some("older live in batch"));
 
-    // 4. P2 #8: ON → OFF rollback even when newest quiet reply (>900s ahead of
-    //    older live quiet reply) was deleted while ON.
+    // 4. Rollback from ON to OFF recovers an older live quiet reply even when
+    //    a newer quiet reply (>900s ahead) was deleted while ON.
     let rb_root = f.post(&f.me, "rollback root", 100).await;
     let rb_p1 = f.reply(&f.other, &rb_root, "rb person read", 101).await;
     f.mark_through(Some(&rb_root), &rb_p1).await;
     store_quiet(&f, &f.other, &rb_root, "rb older quiet", 102).await;
     let rb_a2 = store_quiet(&f, &f.other, &rb_root, "rb newer quiet deleted", 1200).await;
     assert!(!f.row(&rb_root.id.to_hex()).await.unread);
-    soft_delete_event(&f, &rb_a2).await;
+    soft_delete_reply(&f, &rb_root, &rb_a2).await;
 
     drop(_guard);
     let restored = f.row(&toggle_root.id.to_hex()).await;
@@ -4310,14 +4331,13 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     assert!(rb_restored.unread && preview_text(&rb_restored) == Some("rb older quiet"));
 }
 
-/// Rollout & lifecycle regressions:
-/// - P1 #1 (round 1): OFF → ON repairs `thread_heads` past engagement rank 512
+/// Rollout and lifecycle regressions:
+/// - Turning the setting on repairs `thread_heads` past engagement rank 512
 ///   and freshly followed threads (`engaged_at = epoch 0`).
-/// - P1 #1 (round 2): mixed-version rolling deploy (new pod P1 indexed, old pod
-///   P2 `NULL`, new pod P3 indexed) drained by resumable multi-batch
-///   `backfill_thread_attention` recovers unread P2 when P3 is deleted.
-/// - P1 #2 (round 2): ON → OFF → ON re-enable repairs previously verified
-///   threads past engagement rank 512 after off-mode writes leave `seen_at = NULL`.
+/// - Resumable multi-batch `backfill_thread_attention` drains mixed-version
+///   `NULL` rows so deleting a newer reply recovers an older unread reply.
+/// - Re-enabling after a temporary disable (ON to OFF to ON) repairs threads
+///   past engagement rank 512 even when off-mode writes leave `seen_at = NULL`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows() {
@@ -4348,17 +4368,7 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
         .await;
     store_quiet(&f, &f.other, &old_root, "quiet head on old", 12).await;
     f.follow(&old_root, Follow::Followed).await;
-    sqlx::query(
-        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(old_root.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("age old_root engagement");
+    age_thread_engagement(&f, &old_root, 35).await;
     sqlx::query(
         "UPDATE thread_metadata SET attention_received_at = NULL \
          WHERE community_id = $1 AND root_event_id = $2",
@@ -4373,25 +4383,7 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     f.follow(&fresh_root, Follow::Followed).await;
     store_quiet(&f, &f.other, &fresh_root, "quiet on fresh followed", 15).await;
 
-    let now_ts = chrono::Utc::now();
-    sqlx::query(
-        "WITH gen AS (
-            SELECT g, decode('bb' || lpad(to_hex(g), 62, '0'), 'hex') AS root_id
-            FROM generate_series(1, 520) AS g
-        ), ins_f AS (
-            INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, state, engaged_at)
-            SELECT $1, $2, $3, root_id, 'default', $4 - make_interval(secs => g) FROM gen
-        )
-        INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at)
-        SELECT $1, root_id, $3, $4, $4 FROM gen",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(now_ts)
-    .execute(&f.pool)
-    .await
-    .expect("seed 520 engaged threads");
+    seed_engaged_threads(&f, "bb", 520).await;
     let _ = f.list().await;
 
     // Resumable multi-batch backfill drains all NULL rows before enabling.
@@ -4420,14 +4412,14 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     assert!(page.rows.iter().all(|r| r.id != fresh_root.id.to_hex()));
 
     // Deleting P3 on the mixed-version thread recovers unread P2, not read P1.
-    soft_delete_event(&f, &mp3).await;
+    soft_delete_reply(&f, &mixed_root, &mp3).await;
     let mixed_row = f.row(&mixed_root.id.to_hex()).await;
     assert!(mixed_row.unread && preview_text(&mixed_row) == Some("old pod unread P2"));
     assert_eq!(mixed_row.preview.as_ref().unwrap().id, mp2.id.to_hex());
 
-    // P1 #2: ON → OFF → ON past rank 512. `old_root` is now verified in filtered
-    // mode with `seen_at = NULL`. Switch OFF, write an unread person reply then
-    // a quiet reply (off-mode writer keeps `seen_at = NULL` and overwrites head),
+    // ON to OFF to ON past rank 512: `old_root` is verified in filtered mode
+    // with `seen_at = NULL`. Switch OFF, write an unread person reply then a
+    // quiet reply (off-mode writer keeps `seen_at = NULL` and overwrites head),
     // switch back ON, and confirm a list read repairs `old_root`.
     drop(guard);
     let off_person = f
@@ -4448,14 +4440,14 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     );
 }
 
-/// P2 (round 3): if `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled
-/// before `backfill_thread_attention` finishes (or while an old pod still writes
+/// If `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled before
+/// `backfill_thread_attention` finishes (or while an old pod still writes
 /// `NULL`), `fill_threads(true)` stamps `filtered_verified_id` from an
-/// incomplete index. Rerunning `backfill_thread_attention` must invalidate
+/// incomplete index. Rerunning `backfill_thread_attention` invalidates
 /// `filtered_verified_id` on roots it classifies as earning so threads past
-/// engagement rank 512 — including >30-day followed threads — recover on both
-/// `since` and full list reads, while soft-deleting a `NULL` reply sets
-/// `attention_received_at = '-infinity'` so backfill never indexes it.
+/// engagement rank 512 (including followed threads older than 30 days) recover
+/// on both `since` and full list reads, while soft-deleting a `NULL` reply
+/// writes `attention_received_at = '-infinity'` so backfill never indexes it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
@@ -4507,17 +4499,7 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
     .execute(&f.pool)
     .await
     .expect("age and reset far_root thread_metadata");
-    sqlx::query(
-        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(far_root.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("age far_root engagement");
+    age_thread_engagement(&f, &far_root, 35).await;
 
     // 2. Mixed thread past rank 512: indexed read P1 + straggler NULL unread P2 + quiet Q3.
     let mx_root = f.post(&f.me, "mixed rank-520 root", 10).await;
@@ -4528,17 +4510,7 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
         .await;
     store_quiet(&f, &f.other, &mx_root, "mx quiet Q3", 13).await;
     f.follow(&mx_root, Follow::Followed).await;
-    sqlx::query(
-        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
-         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(mx_root.id.as_bytes().as_slice())
-    .execute(&f.pool)
-    .await
-    .expect("age mx_root engagement");
+    age_thread_engagement(&f, &mx_root, 35).await;
     sqlx::query(
         "UPDATE thread_metadata SET attention_received_at = NULL \
          WHERE community_id = $1 AND event_id = $2",
@@ -4561,18 +4533,7 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
     .execute(&f.pool)
     .await
     .expect("reset del_reply to NULL");
-    assert!(
-        crate::store::event_deletion::soft_delete_event_and_update_thread(
-            &f.pool,
-            f.community,
-            del_reply.id.as_bytes(),
-            Some(del_root.id.as_bytes()),
-            Some(del_root.id.as_bytes()),
-        )
-        .await
-        .expect("production soft_delete_event_and_update_thread"),
-        "del_reply must be deleted"
-    );
+    soft_delete_reply(&f, &del_root, &del_reply).await;
     let del_is_neg_inf: bool = sqlx::query_scalar(
         "SELECT attention_received_at = '-infinity'::timestamptz FROM thread_metadata \
          WHERE community_id = $1 AND event_id = $2",
@@ -4588,25 +4549,7 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
     );
 
     // Push far_root and mx_root past the 512-thread probe cap.
-    let now_ts = chrono::Utc::now();
-    sqlx::query(
-        "WITH gen AS (
-            SELECT g, decode('cc' || lpad(to_hex(g), 62, '0'), 'hex') AS root_id
-            FROM generate_series(1, 520) AS g
-        ), ins_f AS (
-            INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, state, engaged_at)
-            SELECT $1, $2, $3, root_id, 'default', $4 - make_interval(secs => g) FROM gen
-        )
-        INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at)
-        SELECT $1, root_id, $3, $4, $4 FROM gen",
-    )
-    .bind(f.community.as_uuid())
-    .bind(f.me.public_key().to_bytes().as_slice())
-    .bind(f.channel)
-    .bind(now_ts)
-    .execute(&f.pool)
-    .await
-    .expect("seed 520 engaged threads");
+    seed_engaged_threads(&f, "cc", 520).await;
 
     // Enable the flag BEFORE running backfill: reads stamp stale filtered_verified_id.
     let _guard = SkipAgentsOnlyGuard::enable();
@@ -4632,16 +4575,8 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
     assert_eq!(bf.earning, 2, "far_p1 + mx_p2 earn attention");
 
     for root in [&far_root, &mx_root] {
-        let verified: Option<Vec<u8>> = sqlx::query_scalar(
-            "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
-        )
-        .bind(f.community.as_uuid())
-        .bind(root.id.as_bytes().as_slice())
-        .fetch_one(&f.pool)
-        .await
-        .expect("filtered_verified_id after late backfill");
         assert!(
-            verified.is_none(),
+            filtered_verified_id(&f, root).await.is_none(),
             "late backfill must clear filtered_verified_id for earning root"
         );
     }
@@ -4689,16 +4624,8 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
             .expect("rerun backfill");
     assert_eq!(rerun.classified, 0);
     assert_eq!(rerun.earning, 0);
-    let far_verified: Option<Vec<u8>> = sqlx::query_scalar(
-        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
-    )
-    .bind(f.community.as_uuid())
-    .bind(far_root.id.as_bytes().as_slice())
-    .fetch_one(&f.pool)
-    .await
-    .expect("far_root verified after rerun");
     assert_eq!(
-        far_verified.as_deref(),
+        filtered_verified_id(&f, &far_root).await.as_deref(),
         Some(far_p1.id.as_bytes().as_slice())
     );
 }

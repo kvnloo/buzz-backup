@@ -14,3 +14,21 @@ pub(super) fn earns_attention_sql(tags: &str) -> String {
             WHERE tag->>0 = '{AUDIENCE_TAG}' AND tag->>1 = '{AGENTS_AUDIENCE}')"
     )
 }
+
+/// Arrival timestamp to index in `thread_metadata.attention_received_at`:
+/// `Some(received_at)` for eligible attention-earning replies, or `None`
+/// (stored as `'-infinity'`) for depth-0 stubs, ineligible kinds, and
+/// agents-only replies.
+pub(crate) fn thread_attention_received_at(
+    event: &nostr::Event,
+    depth: i32,
+    has_root: bool,
+    received_at: chrono::DateTime<chrono::Utc>,
+) -> Option<chrono::DateTime<chrono::Utc>> {
+    (depth >= 1
+        && has_root
+        && crate::store::personal_read::ELIGIBLE_KINDS
+            .contains(&(u32::from(event.kind.as_u16()) as i32))
+        && buzz_core::attention::earns_attention(event))
+    .then_some(received_at)
+}

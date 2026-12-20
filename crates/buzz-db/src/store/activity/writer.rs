@@ -208,12 +208,12 @@ pub(crate) fn stage(
     let kind = u32::from(event.kind.as_u16());
     let skip_quiet_thread = skip_agents_only_threads();
     let staged = tx.channel_activity(channel);
-    if kind == KIND_STREAM_MESSAGE_EDIT {
-        if !skip_quiet_thread {
-            if let Some(root) = root {
-                staged.seen(root, created_at);
-            }
+    if !skip_quiet_thread {
+        if let Some(root) = root {
+            staged.seen(root, created_at);
         }
+    }
+    if kind == KIND_STREAM_MESSAGE_EDIT {
         if let Some(target) = edit_target(event) {
             staged.edit(StagedEdit {
                 target,
@@ -225,11 +225,6 @@ pub(crate) fn stage(
         return;
     }
     if !ELIGIBLE_KINDS.contains(&(kind as i32)) {
-        if !skip_quiet_thread {
-            if let Some(root) = root {
-                staged.seen(root, created_at);
-            }
-        }
         return;
     }
     let author = event.pubkey.to_bytes();
@@ -243,20 +238,18 @@ pub(crate) fn stage(
     let top_level =
         thread.is_none_or(|meta| meta.depth == 0 || (meta.depth == 1 && meta.broadcast));
     let earns = buzz_core::attention::earns_attention(event);
-    if let Some(root) = root {
-        // When agents-only replies are skipped for thread unread and previews,
-        // quiet replies leave `thread_heads` untouched; only attention-earning
-        // replies stage thread updates.
-        if !skip_quiet_thread || earns {
-            staged.seen(root, created_at);
-        }
-    }
     // A message that earns no attention is never a conversation's preview.
     if top_level && earns {
         keep_newer(&mut staged.head, message.clone());
     }
-    if let Some(thread) = root.and_then(|root| staged.threads.get_mut(&root)) {
-        if !skip_quiet_thread || earns {
+    if let Some(root) = root.filter(|_| !skip_quiet_thread || earns) {
+        // When agents-only replies are skipped for thread unread and previews,
+        // quiet replies leave `thread_heads` untouched; only attention-earning
+        // replies stage thread updates.
+        if skip_quiet_thread {
+            staged.seen(root, created_at);
+        }
+        if let Some(thread) = staged.threads.get_mut(&root) {
             keep_newer(&mut thread.newest, message);
         }
     }

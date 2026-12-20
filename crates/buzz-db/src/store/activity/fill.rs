@@ -397,9 +397,9 @@ impl Db {
             .bind(&roots)
             .execute(tx.conn())
             .await?;
-            if skip_agents_only_threads {
+            let clear_sql = if skip_agents_only_threads {
                 // scope-lint: manual: updates thread_heads on community_id = $1; events check binds community_id = $1
-                sqlx::query(sqlx::AssertSqlSafe(format!(
+                format!(
                     "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL, \
                         activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
                         seen_at = NULL, filtered_verified_id = NULL, updated_at = clock_timestamp() \
@@ -408,26 +408,23 @@ impl Db {
                             WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
                                 AND e.id = h.activity_id AND e.deleted_at IS NULL AND {earns})",
                     earns = earns_attention_sql("e.tags"),
-                )))
-                .bind(community.as_uuid())
-                .bind(&roots)
-                .execute(tx.conn())
-                .await?;
-            } else {
-                sqlx::query(
-                    "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL, \
-                        activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
-                        updated_at = clock_timestamp() \
-                     WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.activity_id IS NOT NULL \
-                        AND NOT EXISTS (SELECT 1 FROM events e \
-                            WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
-                                AND e.id = h.activity_id AND e.deleted_at IS NULL)",
                 )
+            } else {
+                "UPDATE thread_heads h SET activity_at = NULL, activity_id = NULL, \
+                    activity_created_at = NULL, activity_pubkey = NULL, activity_text = NULL, \
+                    updated_at = clock_timestamp() \
+                 WHERE h.community_id = $1 AND h.root_id = ANY($2) AND h.activity_id IS NOT NULL \
+                    AND NOT EXISTS (SELECT 1 FROM events e \
+                        WHERE e.community_id = $1 AND e.created_at = h.activity_created_at \
+                            AND e.id = h.activity_id AND e.deleted_at IS NULL)"
+                    .to_string()
+            };
+            // scope-lint: manual: updates thread_heads on community_id = $1; events check binds community_id = $1
+            sqlx::query(sqlx::AssertSqlSafe(clear_sql))
                 .bind(community.as_uuid())
                 .bind(&roots)
                 .execute(tx.conn())
                 .await?;
-            }
             fill_threads(
                 tx.conn(),
                 community,

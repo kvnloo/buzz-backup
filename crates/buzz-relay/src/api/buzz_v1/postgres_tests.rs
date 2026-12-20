@@ -1889,14 +1889,14 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
         builder.sign_with_keys(author).unwrap()
     };
 
-    // Only agents replied on a followed thread → not listed and totals.thread is 0.
+    // Only agents replied on a followed thread: not listed and totals.thread is 0.
     let quiet1 = make_reply(&f.other, "agent step 1", true, vec![]);
     f.publish(&quiet1, &f.other).await;
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
     assert_eq!(page["rows"], json!([]), "{page}");
     assert_eq!(page["totals"]["thread"], 0, "{page}");
 
-    // A person replies after → thread is listed, unread, previews person.
+    // A person replies after: thread is listed, unread, and previews the person.
     let person1 = make_reply(&f.other, "person answer", false, vec![]);
     f.publish(&person1, &f.other).await;
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
@@ -1918,8 +1918,8 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
     assert_eq!(res["rows"][0]["unread"], false, "{res}");
 
-    // Reader's own agent posts agents-only (with NIP-OA auth tag) → stays read,
-    // preview stays person1.
+    // Reader's own agent posts agents-only (with NIP-OA auth tag): stays read
+    // and keeps person1 as the preview.
     let auth_tag = Tag::parse(["auth", &f.actor.public_key().to_hex(), "", "owner"]).unwrap();
     let own_quiet = make_reply(&own_agent, "own agent quiet", true, vec![auth_tag.clone()]);
     f.publish(&own_quiet, &own_agent).await;
@@ -1931,8 +1931,8 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     );
     assert_eq!(page["totals"]["thread"], 0, "{page}");
 
-    // Flag thread manually unread, then another agents-only reply arrives →
-    // stays unread and keeps person1 preview.
+    // Flag thread manually unread, then another agents-only reply arrives:
+    // stays unread and keeps person1 as the preview.
     let flag = json!({ "type": "mark_unread", "target": target });
     let res = f.write(json!([flag])).await;
     assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
@@ -1951,8 +1951,8 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     assert_eq!(res["outcomes"], json!([{"status": "applied"}]));
     assert_eq!(res["rows"][0]["unread"], false, "{res}");
 
-    // Reader's own agent posts ordinary reply → transitions unread false→true
-    // and updates preview.
+    // Reader's own agent posts an ordinary reply: transitions unread from false
+    // to true and updates the preview.
     let own_real = make_reply(&own_agent, "own agent report", false, vec![auth_tag]);
     f.publish(&own_real, &own_agent).await;
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;

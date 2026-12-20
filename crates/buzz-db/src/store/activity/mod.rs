@@ -34,6 +34,7 @@ mod model;
 mod read;
 mod writer;
 
+pub(crate) use attention::thread_attention_received_at;
 pub use fill::{AttentionBackfilled, Warmed};
 pub use model::*;
 #[cfg(test)]

@@ -112,7 +112,7 @@ enum Command {
     /// rows that are missing or behind.
     WarmActivity,
     /// Classify pre-migration `thread_metadata.attention_received_at` rows
-    /// (`NULL` → arrival time or `'-infinity'`) in resumable bounded batches.
+    /// (`NULL` to arrival time or `'-infinity'`) in resumable bounded batches.
     ///
     /// Run once per community after every relay runs this release (with
     /// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=false`) and before enabling

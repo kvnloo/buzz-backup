@@ -2333,12 +2333,12 @@ pub(crate) async fn insert_event_with_thread_metadata_tx(
             )
             .await?;
             let broadcast_val: bool = meta.broadcast;
-            let attention_received_at = (meta.depth >= 1
-                && meta.root_event_id.is_some()
-                && crate::store::personal_read::ELIGIBLE_KINDS
-                    .contains(&(u32::from(event.kind.as_u16()) as i32))
-                && buzz_core::attention::earns_attention(event))
-            .then_some(received_at);
+            let attention_received_at = crate::store::activity::thread_attention_received_at(
+                event,
+                meta.depth,
+                meta.root_event_id.is_some(),
+                received_at,
+            );
 
             let tm_result = sqlx::query(
                 r#"
