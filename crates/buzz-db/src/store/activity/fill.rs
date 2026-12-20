@@ -618,7 +618,7 @@ impl Db {
                     )
                     .await?;
                     sqlx::raw_sql(
-                        "SET LOCAL statement_timeout = '30000ms'; SET LOCAL lock_timeout = '5000ms'; SET LOCAL jit = off",
+                        "SET LOCAL statement_timeout = '30000ms'; SET LOCAL lock_timeout = '500ms'; SET LOCAL jit = off",
                     )
                     .execute(tx.conn())
                     .await?;
