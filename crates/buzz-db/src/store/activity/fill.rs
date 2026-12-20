@@ -587,11 +587,10 @@ impl Db {
                         AND tm.event_id = u.event_id AND tm.attention_received_at IS NULL \
                     RETURNING tm.root_event_id, (tm.attention_received_at > '-infinity'::timestamptz) AS earning), \
                  invalidated AS (UPDATE thread_heads SET filtered_verified_id = NULL, \
-                        updated_at = clock_timestamp() \
+                        updated_at = CASE WHEN filtered_verified_id IS NOT NULL \
+                            THEN clock_timestamp() ELSE updated_at END \
                     WHERE community_id = $1 \
-                        AND root_id IN (SELECT DISTINCT root_event_id FROM updated \
-                            WHERE earning AND root_event_id IS NOT NULL) \
-                        AND filtered_verified_id IS NOT NULL) \
+                        AND root_id IN (SELECT root_event_id FROM updated WHERE earning)) \
                  SELECT (SELECT count(*) FROM page) AS scanned, \
                     (SELECT count(*) FROM updated) AS classified, \
                     (SELECT count(*) FILTER (WHERE earning) FROM updated) AS earning, \
