@@ -3719,7 +3719,7 @@ async fn soft_delete_event(f: &Fixture, event: &Event) {
     sqlx::query(
         "UPDATE thread_metadata SET attention_received_at = '-infinity'::timestamptz \
          WHERE community_id = $1 AND event_created_at = $2 AND event_id = $3 \
-           AND attention_received_at > '-infinity'::timestamptz",
+           AND attention_received_at IS DISTINCT FROM '-infinity'::timestamptz",
     )
     .bind(f.community.as_uuid())
     .bind(ts)
@@ -4445,5 +4445,260 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     assert_eq!(
         repaired.preview.as_ref().unwrap().id,
         off_person.id.to_hex()
+    );
+}
+
+/// P2 (round 3): if `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled
+/// before `backfill_thread_attention` finishes (or while an old pod still writes
+/// `NULL`), `fill_threads(true)` stamps `filtered_verified_id` from an
+/// incomplete index. Rerunning `backfill_thread_attention` must invalidate
+/// `filtered_verified_id` on roots it classifies as earning so threads past
+/// engagement rank 512 — including >30-day followed threads — recover on both
+/// `since` and full list reads, while soft-deleting a `NULL` reply sets
+/// `attention_received_at = '-infinity'` so backfill never indexes it.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
+    let f = fixture().await;
+    f.list().await;
+
+    // Backdate account start so 35-day-old replies are unread.
+    sqlx::query(
+        "UPDATE personal_read_accounts SET started_at = now() - interval '40 days' \
+         WHERE community_id = $1 AND actor = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("backdate started_at");
+
+    // 1. Followed thread past rank 512 whose only reply is 35 days old and NULL.
+    let far_root = f.post(&f.me, "far old root", 1).await;
+    let far_p1 = f
+        .reply(&f.other, &far_root, "35-day-old unread reply", 2)
+        .await;
+    f.follow(&far_root, Follow::Followed).await;
+    sqlx::query(
+        "UPDATE events SET created_at = created_at - interval '35 days', \
+            received_at = now() - interval '35 days' \
+         WHERE community_id = $1 AND id = ANY($2)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(vec![
+        far_root.id.as_bytes().to_vec(),
+        far_p1.id.as_bytes().to_vec(),
+    ])
+    .execute(&f.pool)
+    .await
+    .expect("age far_root events");
+    sqlx::query(
+        "UPDATE thread_metadata SET event_created_at = event_created_at - interval '35 days', \
+            parent_event_created_at = parent_event_created_at - interval '35 days', \
+            root_event_created_at = root_event_created_at - interval '35 days', \
+            attention_received_at = NULL \
+         WHERE community_id = $1 AND event_id = ANY($2)",
+    )
+    .bind(f.community.as_uuid())
+    .bind(vec![
+        far_root.id.as_bytes().to_vec(),
+        far_p1.id.as_bytes().to_vec(),
+    ])
+    .execute(&f.pool)
+    .await
+    .expect("age and reset far_root thread_metadata");
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(far_root.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("age far_root engagement");
+
+    // 2. Mixed thread past rank 512: indexed read P1 + straggler NULL unread P2 + quiet Q3.
+    let mx_root = f.post(&f.me, "mixed rank-520 root", 10).await;
+    let mx_p1 = f.reply(&f.other, &mx_root, "mx read P1", 11).await;
+    f.mark_through(Some(&mx_root), &mx_p1).await;
+    let mx_p2 = f
+        .reply(&f.other, &mx_root, "mx straggler NULL P2", 12)
+        .await;
+    store_quiet(&f, &f.other, &mx_root, "mx quiet Q3", 13).await;
+    f.follow(&mx_root, Follow::Followed).await;
+    sqlx::query(
+        "UPDATE personal_read_frontiers SET engaged_at = now() - interval '35 days' \
+         WHERE community_id = $1 AND actor = $2 AND channel_id = $3 AND root_id = $4",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(mx_root.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("age mx_root engagement");
+    sqlx::query(
+        "UPDATE thread_metadata SET attention_received_at = NULL \
+         WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(mx_p2.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("simulate straggler NULL mx_p2");
+
+    // 3. Soft-deleting a NULL reply writes '-infinity' so backfill never indexes it.
+    let del_root = f.post(&f.me, "null-delete root", 5).await;
+    let del_reply = f.reply(&f.other, &del_root, "null then deleted", 6).await;
+    sqlx::query(
+        "UPDATE thread_metadata SET attention_received_at = NULL \
+         WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(del_reply.id.as_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("reset del_reply to NULL");
+    assert!(
+        crate::store::event_deletion::soft_delete_event_and_update_thread(
+            &f.pool,
+            f.community,
+            del_reply.id.as_bytes(),
+            Some(del_root.id.as_bytes()),
+            Some(del_root.id.as_bytes()),
+        )
+        .await
+        .expect("production soft_delete_event_and_update_thread"),
+        "del_reply must be deleted"
+    );
+    let del_is_neg_inf: bool = sqlx::query_scalar(
+        "SELECT attention_received_at = '-infinity'::timestamptz FROM thread_metadata \
+         WHERE community_id = $1 AND event_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(del_reply.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("check del_reply attention_received_at");
+    assert!(
+        del_is_neg_inf,
+        "soft_delete_event must classify NULL rows to '-infinity'"
+    );
+
+    // Push far_root and mx_root past the 512-thread probe cap.
+    let now_ts = chrono::Utc::now();
+    sqlx::query(
+        "WITH gen AS (
+            SELECT g, decode('cc' || lpad(to_hex(g), 62, '0'), 'hex') AS root_id
+            FROM generate_series(1, 520) AS g
+        ), ins_f AS (
+            INSERT INTO personal_read_frontiers (community_id, actor, channel_id, root_id, state, engaged_at)
+            SELECT $1, $2, $3, root_id, 'default', $4 - make_interval(secs => g) FROM gen
+        )
+        INSERT INTO thread_heads (community_id, root_id, channel_id, seen_at, updated_at)
+        SELECT $1, root_id, $3, $4, $4 FROM gen",
+    )
+    .bind(f.community.as_uuid())
+    .bind(f.me.public_key().to_bytes().as_slice())
+    .bind(f.channel)
+    .bind(now_ts)
+    .execute(&f.pool)
+    .await
+    .expect("seed 520 engaged threads");
+
+    // Enable the flag BEFORE running backfill: reads stamp stale filtered_verified_id.
+    let _guard = SkipAgentsOnlyGuard::enable();
+    let poisoned = f.list().await;
+    assert!(
+        poisoned.rows.iter().all(|r| r.id != far_root.id.to_hex()),
+        "far_root is hidden before backfill"
+    );
+    let poisoned_mx = poisoned
+        .rows
+        .iter()
+        .find(|r| r.id == mx_root.id.to_hex())
+        .expect("mx_root shows stale P1 before backfill");
+    assert!(!poisoned_mx.unread && preview_text(poisoned_mx) == Some("mx read P1"));
+    let marker = poisoned.marker.expect("poisoned list marker");
+
+    // Late backfill classifies far_p1 + mx_p2 and invalidates both thread_heads.
+    let bf =
+        f.db.backfill_thread_attention_for_test(f.community, 2)
+            .await
+            .expect("late backfill");
+    assert_eq!(bf.classified, 3, "far_root (depth 0) + far_p1 + mx_p2");
+    assert_eq!(bf.earning, 2, "far_p1 + mx_p2 earn attention");
+
+    for root in [&far_root, &mx_root] {
+        let verified: Option<Vec<u8>> = sqlx::query_scalar(
+            "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+        )
+        .bind(f.community.as_uuid())
+        .bind(root.id.as_bytes().as_slice())
+        .fetch_one(&f.pool)
+        .await
+        .expect("filtered_verified_id after late backfill");
+        assert!(
+            verified.is_none(),
+            "late backfill must clear filtered_verified_id for earning root"
+        );
+    }
+
+    // Both `since` and full list reads recover far_root (>30d, rank >512) and mx_root.
+    let since_page = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let since_far = since_page
+        .rows
+        .iter()
+        .find(|r| r.id == far_root.id.to_hex())
+        .expect("since recovers >30d far_root past rank 512");
+    assert!(since_far.unread && preview_text(since_far) == Some("35-day-old unread reply"));
+    assert_eq!(since_far.preview.as_ref().unwrap().id, far_p1.id.to_hex());
+    let since_mx = since_page
+        .rows
+        .iter()
+        .find(|r| r.id == mx_root.id.to_hex())
+        .expect("since recovers mx_root past rank 512");
+    assert!(since_mx.unread && preview_text(since_mx) == Some("mx straggler NULL P2"));
+    assert_eq!(since_mx.preview.as_ref().unwrap().id, mx_p2.id.to_hex());
+
+    let recovered = f.list().await;
+    let rec_far = recovered
+        .rows
+        .iter()
+        .find(|r| r.id == far_root.id.to_hex())
+        .expect("list recovers far_root");
+    assert!(rec_far.unread && rec_far.preview.as_ref().unwrap().id == far_p1.id.to_hex());
+    let rec_mx = recovered
+        .rows
+        .iter()
+        .find(|r| r.id == mx_root.id.to_hex())
+        .expect("list recovers mx_root");
+    assert!(rec_mx.unread && rec_mx.preview.as_ref().unwrap().id == mx_p2.id.to_hex());
+
+    // Idempotent rerun touches nothing and leaves filtered_verified_id stamped.
+    let rerun =
+        f.db.backfill_thread_attention_for_test(f.community, 2)
+            .await
+            .expect("rerun backfill");
+    assert_eq!(rerun.classified, 0);
+    assert_eq!(rerun.earning, 0);
+    let far_verified: Option<Vec<u8>> = sqlx::query_scalar(
+        "SELECT filtered_verified_id FROM thread_heads WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(far_root.id.as_bytes().as_slice())
+    .fetch_one(&f.pool)
+    .await
+    .expect("far_root verified after rerun");
+    assert_eq!(
+        far_verified.as_deref(),
+        Some(far_p1.id.as_bytes().as_slice())
     );
 }

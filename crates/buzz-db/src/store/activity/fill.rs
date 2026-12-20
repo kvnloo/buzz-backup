@@ -10,7 +10,10 @@ use uuid::Uuid;
 use super::{
     attention::earns_attention_sql,
     model::{FILL_SCAN, HORIZON_SECONDS, PREVIEW_CHARS},
-    writer::{channel_merge_sql, filtered_thread_merge_sql, not_future, thread_merge_sql},
+    writer::{
+        channel_merge_sql, filtered_thread_merge_sql, not_future, thread_merge_sql,
+        THREAD_HEAD_FILTERED_UNVERIFIED,
+    },
 };
 use crate::{
     observability,
@@ -132,8 +135,7 @@ fn thread_wanting(root: &str, channel: &str, skip_agents_only_threads: bool) -> 
     }
     format!(
         "(h.root_id IS NULL
-    OR h.seen_at IS NOT NULL
-    OR h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)
+    OR {THREAD_HEAD_FILTERED_UNVERIFIED}
     OR COALESCE((SELECT (h.activity_at IS NULL OR h.activity_id IS NULL
             OR n.attention_received_at > h.activity_at
             OR (n.attention_received_at = h.activity_at AND n.event_id < h.activity_id))
@@ -227,10 +229,9 @@ pub(super) async fn wanting_channels(
 // scope-lint: manual: f, cm, c, h on community_id = $1; thread_wanting() probes bind community_id = $1
 pub(super) fn wanting_threads_sql(skip_agents_only_threads: bool) -> String {
     let missing = if skip_agents_only_threads {
-        "h.root_id IS NULL OR h.seen_at IS NOT NULL \
-            OR h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)"
+        format!("h.root_id IS NULL OR {THREAD_HEAD_FILTERED_UNVERIFIED}")
     } else {
-        "h.root_id IS NULL"
+        "h.root_id IS NULL".to_string()
     };
     format!(
         r#"SELECT f.channel_id, f.root_id FROM (
@@ -570,7 +571,7 @@ impl Db {
         let kinds = eligible();
         let earns = earns_attention_sql("e.tags");
         let build_sql = |cursor: &str| {
-            // scope-lint: manual: thread_metadata and events bind community_id = $1
+            // scope-lint: manual: thread_metadata, events, and thread_heads bind community_id = $1
             format!(
                 "WITH page AS (SELECT community_id, event_created_at, event_id, depth, root_event_id, \
                     attention_received_at FROM thread_metadata WHERE community_id = $1{cursor} \
@@ -584,7 +585,13 @@ impl Db {
                         AND e.created_at = u.event_created_at AND e.id = u.event_id \
                     WHERE tm.community_id = u.community_id AND tm.event_created_at = u.event_created_at \
                         AND tm.event_id = u.event_id AND tm.attention_received_at IS NULL \
-                    RETURNING (tm.attention_received_at > '-infinity'::timestamptz) AS earning) \
+                    RETURNING tm.root_event_id, (tm.attention_received_at > '-infinity'::timestamptz) AS earning), \
+                 invalidated AS (UPDATE thread_heads SET filtered_verified_id = NULL, \
+                        updated_at = clock_timestamp() \
+                    WHERE community_id = $1 \
+                        AND root_id IN (SELECT DISTINCT root_event_id FROM updated \
+                            WHERE earning AND root_event_id IS NOT NULL) \
+                        AND filtered_verified_id IS NOT NULL) \
                  SELECT (SELECT count(*) FROM page) AS scanned, \
                     (SELECT count(*) FROM updated) AS classified, \
                     (SELECT count(*) FILTER (WHERE earning) FROM updated) AS earning, \
@@ -616,7 +623,7 @@ impl Db {
                     )
                     .execute(tx.conn())
                     .await?;
-                    // scope-lint: manual: thread_metadata and events bind community_id = $1
+                    // scope-lint: manual: thread_metadata, events, and thread_heads bind community_id = $1
                     let mut q = sqlx::query(sqlx::AssertSqlSafe(sql.as_str()))
                         .bind(community.as_uuid())
                         .bind(batch_size)

@@ -166,7 +166,9 @@ For threads, this rule is gated behind
 agents-only reply, previews it, and turns unread for people already in the
 thread. With the setting on, an agents-only reply never becomes a thread's
 preview, moves its row, or marks it unread for people; a later reply that earns
-attention still does, and a thread already marked unread stays unread.
+attention still does, and a thread already marked unread stays unread. In
+particular, a thread you were tagged in counts as yours for later replies for 30
+days, and agents-only replies do not mark it unread while this setting is on.
 
 The relay decides this in one place (`buzz_core::attention::earns_attention`,
 with its SQL twin in `crates/buzz-db/src/store/activity/attention.rs`), so
@@ -839,7 +841,13 @@ unconditionally). Deploy this release fleet-wide with
 then run `buzz-admin backfill-thread-attention` for each community (resumable,
 bounded 1,000-row transactions, safe while serving) to classify pre-migration
 `thread_metadata` rows before enabling
-`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Turning the setting on repairs
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Enabling the setting before
+`backfill-thread-attention` finishes — or while older pods are still writing
+`NULL` rows — silently hides unclassified replies with no runtime error;
+rerunning `buzz-admin backfill-thread-attention` after older pods exit
+invalidates affected `thread_heads` rows and recovers them (including threads
+past engagement rank 512 and older than 30 days) on the next read. Turning the
+setting on repairs
 existing `thread_heads` rows whose cached preview was agents-only on read
 regardless of engagement rank (or ahead of time for the last 30 days with
 `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true buzz-admin warm-activity`, which

@@ -1144,6 +1144,16 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
     )
 }
 
+/// Predicate on `thread_heads h` holding iff `h` was verified under
+/// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` for its current `activity_id`.
+pub(super) const THREAD_HEAD_FILTERED_VERIFIED: &str =
+    "(h.seen_at IS NULL AND h.filtered_verified_id = COALESCE(h.activity_id, ''::bytea))";
+/// Negated filtered-verification predicate on `thread_heads h`: true when an
+/// off-mode writer stamped `seen_at` or `filtered_verified_id` no longer binds
+/// to `COALESCE(h.activity_id, ''::bytea)`.
+pub(super) const THREAD_HEAD_FILTERED_UNVERIFIED: &str =
+    "(h.seen_at IS NOT NULL OR h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea))";
+
 /// Thread merge for `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`. Leaves
 /// `seen_at` NULL so turning the setting back off lets `main`'s reads (within
 /// the probe cap) and `warm-activity` repair rows written while on.
@@ -1156,30 +1166,26 @@ pub(super) fn thread_merge_sql(seen_new: &str, seen_first: &str) -> String {
 /// clears it and bumps `updated_at` if a staged reply was deleted before flush).
 /// Every assignment is spelled out for the event-floor source policy.
 pub(super) fn filtered_thread_merge_sql(staged_deleted: Option<&str>) -> String {
-    const IS_VERIFIED: &str =
-        "(h.seen_at IS NULL AND h.filtered_verified_id = COALESCE(h.activity_id, ''::bytea))";
-    const UNVERIFIED: &str =
-        "h.filtered_verified_id IS DISTINCT FROM COALESCE(h.activity_id, ''::bytea)";
     let next_id = format!(
         "COALESCE(CASE WHEN {THREAD_ACTIVITY} THEN EXCLUDED.activity_id ELSE h.activity_id END, ''::bytea)"
     );
-    let (verified_expr, updated_expr, extra_where) = match staged_deleted {
+    let (verified_expr, updated_expr, where_clause) = match staged_deleted {
         None => (
             next_id,
             format!("CASE WHEN {THREAD_ACTIVITY} THEN clock_timestamp() ELSE h.updated_at END"),
-            format!(" OR {UNVERIFIED}"),
+            format!("{THREAD_HEAD_FILTERED_UNVERIFIED} OR {THREAD_ACTIVITY}"),
         ),
         Some(deleted) => (
             format!(
                 "CASE WHEN {deleted} THEN NULL::bytea \
-                 WHEN {IS_VERIFIED} THEN {next_id} \
+                 WHEN {THREAD_HEAD_FILTERED_VERIFIED} THEN {next_id} \
                  ELSE NULL::bytea END"
             ),
             format!(
                 "CASE WHEN {THREAD_ACTIVITY} OR {deleted} \
                  THEN clock_timestamp() ELSE h.updated_at END"
             ),
-            format!(" OR ({deleted})"),
+            format!("h.seen_at IS NOT NULL OR {THREAD_ACTIVITY} OR ({deleted})"),
         ),
     };
     format!(
@@ -1197,7 +1203,7 @@ pub(super) fn filtered_thread_merge_sql(staged_deleted: Option<&str>) -> String 
                 THEN EXCLUDED.activity_text ELSE h.activity_text END, \
             filtered_verified_id = {verified_expr}, \
             updated_at = {updated_expr} \
-         WHERE h.seen_at IS NOT NULL OR {THREAD_ACTIVITY}{extra_where}"
+         WHERE {where_clause}"
     )
 }
 

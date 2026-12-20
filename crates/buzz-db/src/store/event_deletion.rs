@@ -547,7 +547,7 @@ pub(crate) async fn soft_delete_event_and_update_thread_in_tx(
                 "UPDATE thread_metadata \
                  SET attention_received_at = '-infinity'::timestamptz \
                  WHERE community_id = $1 AND event_created_at = $2 AND event_id = $3 \
-                   AND attention_received_at > '-infinity'::timestamptz",
+                   AND attention_received_at IS DISTINCT FROM '-infinity'::timestamptz",
             )
             .bind(community_id.as_uuid())
             .bind(created_at)

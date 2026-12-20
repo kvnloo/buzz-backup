@@ -299,7 +299,7 @@ async fn erase_event_metadata(tx: &mut CommunityTx, number: i64) -> Result<()> {
         WHERE w.table_name='events' AND w.batch=$2 AND w.action='would_scrub'
           AND tm.community_id=$1 AND tm.event_id=decode(w.row_key->>'id','hex')
           AND tm.event_created_at=(w.row_key->>'created_at')::timestamptz
-          AND tm.attention_received_at > '-infinity'::timestamptz",
+          AND tm.attention_received_at IS DISTINCT FROM '-infinity'::timestamptz",
     )
     .bind(community)
     .bind(number)
