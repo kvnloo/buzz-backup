@@ -29,13 +29,17 @@
 //! [`channel_heads`]: self
 
 mod attention;
+mod attention_backfill;
 mod fill;
 mod model;
 mod read;
 mod writer;
 
 pub(crate) use attention::thread_attention_received_at;
-pub use fill::{AttentionBackfilled, Warmed};
+pub use attention_backfill::{
+    ThreadAttentionBackfill, ThreadAttentionPosition, THREAD_ATTENTION_BACKFILL_ID,
+};
+pub use fill::Warmed;
 pub use model::*;
 #[cfg(test)]
 pub(crate) use writer::flush;

@@ -600,3 +600,124 @@ async fn the_moderation_home_channel_backfill_is_started_by_an_operator() {
             .expect("read the repaired row");
     assert_eq!(stored, Some(uuid::Uuid::nil()));
 }
+
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn the_thread_attention_backfill_is_started_by_an_operator() {
+    let db = db().await;
+    let store = db.backfill_store();
+    let id = buzz_db::activity::THREAD_ATTENTION_BACKFILL_ID;
+
+    let author = nostr::Keys::generate();
+    let community = db
+        .ensure_configured_community(
+            buzz_db::Scope::Fleet,
+            &format!("attn-worker-{}.example", uuid::Uuid::new_v4().simple()),
+        )
+        .await
+        .expect("create community")
+        .id;
+    let channel = db
+        .create_channel(
+            buzz_db::Scope::Home(community),
+            &format!("ch-{}", uuid::Uuid::new_v4().simple()),
+            buzz_db::channel::ChannelType::Stream,
+            buzz_db::channel::ChannelVisibility::Open,
+            None,
+            &author.public_key().to_bytes(),
+            None,
+        )
+        .await
+        .expect("create channel")
+        .id;
+    let h = nostr::Tag::parse(["h", &channel.to_string()]).expect("h tag");
+    let root = nostr::EventBuilder::new(nostr::Kind::Custom(9), "root")
+        .tag(h.clone())
+        .sign_with_keys(&author)
+        .expect("sign root");
+    db.insert_event_with_thread_metadata(buzz_db::Scope::Channel(community, channel), &root, None)
+        .await
+        .expect("insert root");
+    let reply = nostr::EventBuilder::new(nostr::Kind::Custom(9), "reply")
+        .tag(h)
+        .tag(nostr::Tag::parse(["e", &root.id.to_hex(), "", "reply"]).expect("e tag"))
+        .sign_with_keys(&author)
+        .expect("sign reply");
+    let meta = buzz_db::event::ThreadMetadataParams {
+        event_id: reply.id.as_bytes(),
+        event_created_at: chrono::DateTime::from_timestamp(reply.created_at.as_secs() as i64, 0)
+            .expect("reply ts"),
+        channel_id: channel,
+        parent_event_id: Some(root.id.as_bytes()),
+        parent_event_created_at: chrono::DateTime::from_timestamp(
+            root.created_at.as_secs() as i64,
+            0,
+        ),
+        root_event_id: Some(root.id.as_bytes()),
+        root_event_created_at: chrono::DateTime::from_timestamp(
+            root.created_at.as_secs() as i64,
+            0,
+        ),
+        depth: 1,
+        broadcast: false,
+    };
+    db.insert_event_with_thread_metadata(
+        buzz_db::Scope::Channel(community, channel),
+        &reply,
+        Some(meta),
+    )
+    .await
+    .expect("insert reply");
+    sqlx::query("UPDATE thread_metadata SET attention_received_at = NULL WHERE community_id = $1")
+        .bind(community.as_uuid())
+        .execute(db.pool())
+        .await
+        .expect("simulate pre-migration NULL rows");
+
+    let registrations = super::registrations(false).expect("build the registrations");
+    let shipped = registrations
+        .iter()
+        .find(|registration| registration.definition.id().as_str() == id)
+        .expect("the definition is registered");
+    assert!(!shipped.automatic);
+    let definition = Arc::clone(&shipped.definition);
+    let gate = Arc::new(AtomicBool::new(false));
+    let backfills = Backfills::prepare(&db, catalog(registrations, true), Arc::clone(&gate))
+        .await
+        .expect("prepare");
+    assert!(
+        !gate.load(Ordering::Acquire),
+        "a manual-only definition adds no gate"
+    );
+    assert_eq!(state(&store, id).await, Some(BackfillState::Pending));
+
+    let control = definition
+        .start(
+            &store,
+            &buzz_db::backfill::ExecutionLimits::default(),
+            &op(),
+        )
+        .await
+        .expect("operator start");
+    assert!(
+        matches!(
+            &control,
+            Audited::Fresh(Control::Applied(record)) if record.state == BackfillState::Running
+        ),
+        "unclassified rows leave work to do: {control:?}"
+    );
+
+    run_until(backfills, async || {
+        state(&store, id).await == Some(BackfillState::Completed)
+    })
+    .await;
+    let remaining: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM thread_metadata \
+         WHERE community_id = $1 AND attention_received_at IS NULL",
+    )
+    .bind(community.as_uuid())
+    .fetch_one(db.pool())
+    .await
+    .expect("count remaining NULL");
+    assert_eq!(remaining, 0);
+}

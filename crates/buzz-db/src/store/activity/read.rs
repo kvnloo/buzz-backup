@@ -114,14 +114,15 @@ fn conversations_sql() -> String {
 /// horizon, in channels they are still in. The horizon bounds the list by
 /// recent activity rather than by a person's whole history; a followed thread
 /// is outside it, listed and unread however long ago the person engaged.
+///
+/// When `skip_agents_only_threads` is on, a thread with no attention-earning
+/// reply is kept only while the person has an unmuted manual unread flag on
+/// it, with `preview = NULL` and the channel's creation time as `sort_at` so
+/// no agents-only preview or timestamp leaks.
 fn threads_sql(skip_agents_only_threads: bool) -> String {
-    let earns = if skip_agents_only_threads {
-        format!(" AND {}", earns_attention_sql("e.tags"))
-    } else {
-        String::new()
-    };
-    format!(
-        r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
+    if !skip_agents_only_threads {
+        return format!(
+            r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
         f.channel_id, f.root_id, h.activity_at AS sort_at,
         CASE WHEN e.id IS NOT NULL THEN h.activity_id END AS preview_id,
         h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
@@ -139,14 +140,46 @@ fn threads_sql(skip_agents_only_threads: bool) -> String {
         AND {legacy}
     JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
     LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
-        AND e.id = h.activity_id AND e.deleted_at IS NULL{earns}
+        AND e.id = h.activity_id AND e.deleted_at IS NULL
     WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
         AND h.activity_at IS NOT NULL
         AND (f.state <> 'default' OR f.marked_unread
             OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
         AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
+            legacy = legacy_channel_type_sql("c.channel_type"),
+            anchor = ANCHOR_COLUMNS,
+        );
+    }
+    format!(
+        r#"SELECT 'thread' AS kind, encode(f.root_id, 'hex') AS id,
+        f.channel_id, f.root_id,
+        CASE WHEN e.id IS NOT NULL THEN h.activity_at ELSE c.created_at END AS sort_at,
+        CASE WHEN e.id IS NOT NULL THEN h.activity_id END AS preview_id,
+        h.activity_pubkey AS preview_pubkey, h.activity_created_at AS preview_created_at,
+        h.activity_text AS preview_text,
+        f.state <> 'muted' AND (f.marked_unread
+            OR ((f.state = 'followed' OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
+                AND e.id IS NOT NULL AND h.activity_pubkey <> $2 AND h.activity_at >
+                    GREATEST(COALESCE(f.through_timestamp, '-infinity'),
+                        COALESCE($4::timestamptz, 'infinity')))) AS unread,
+        f.state, {anchor}
+    FROM personal_read_frontiers f
+    JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+        AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+    JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id AND c.deleted_at IS NULL
+        AND {legacy}
+    LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
+    LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
+        AND e.id = h.activity_id AND e.deleted_at IS NULL AND {earns}
+    WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+        AND ((h.activity_at IS NOT NULL AND e.id IS NOT NULL)
+            OR (f.marked_unread AND f.state <> 'muted'))
+        AND (f.state <> 'default' OR f.marked_unread
+            OR f.engaged_at >= $8::timestamptz - make_interval(secs => $9))
+        AND ($17::bytea[] IS NULL OR f.root_id = ANY($17))"#,
         legacy = legacy_channel_type_sql("c.channel_type"),
         anchor = ANCHOR_COLUMNS,
+        earns = earns_attention_sql("e.tags"),
     )
 }
 
@@ -781,7 +814,15 @@ impl Db {
             page.removed = removed(&mut tx, community, &actor_bytes, since.at).await?;
             if wants(1) {
                 page.removed.extend(
-                    removed_threads(&mut tx, community, &actor_bytes, since, snapshot.now).await?,
+                    removed_threads(
+                        &mut tx,
+                        community,
+                        &actor_bytes,
+                        since,
+                        snapshot.now,
+                        skip_agents_only_threads,
+                    )
+                    .await?,
                 );
             }
             // More removals than one read returns: the client reads again.
@@ -1136,43 +1177,73 @@ async fn removed(
 
 /// Threads that left the list since the marker: the person's own change since
 /// `since.seq` (a state set back to `default`, or a flag cleared, on a thread
-/// they are not otherwise part of), or a shared row that lost its last
-/// activity since `since.at` (its only reply was deleted). A thread that only
-/// aged out is not reported.
+/// they are not otherwise part of, or clearing/muting a manual unread reminder
+/// on a thread with no attention-earning reply), or a shared row that lost its
+/// last activity since `since.at` (its only reply was deleted, unless kept by
+/// an unmuted manual unread reminder when `skip_agents_only_threads` is on). A
+/// thread that only aged out is not reported.
 async fn removed_threads(
     conn: &mut PgConnection,
     community: CommunityId,
     actor: &[u8; 32],
     since: Since,
     now: DateTime<Utc>,
+    skip_agents_only_threads: bool,
 ) -> Result<Vec<Removed>> {
     // Only in conversations the person is still in: leaving one, or its
     // deletion, is reported by [`removed`], and its threads go with it.
-    // scope-lint: manual: f, cm, c, h all bind community_id = $1; legacy adds a constant type list
-    let rows = sqlx::query(sqlx::AssertSqlSafe(format!(
-        "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
-         JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
-            AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
-         JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
-            AND c.deleted_at IS NULL AND {legacy}
-         LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
-         WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
-            AND ((f.seq > $3 AND NOT (f.state <> 'default' OR f.marked_unread
-                    OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5),
-                        false)))
-                OR (h.activity_at IS NULL AND h.updated_at >= $7))
-         ORDER BY f.seq LIMIT $6",
-        legacy = legacy_channel_type_sql("c.channel_type"),
-    )))
-    .bind(community.as_uuid())
-    .bind(actor.as_slice())
-    .bind(since.seq)
-    .bind(now)
-    .bind(HORIZON_SECONDS as f64)
-    .bind(MAX_SINCE_ROWS as i64 + 1)
-    .bind(since.at)
-    .fetch_all(&mut *conn)
-    .await?;
+    let sql = if !skip_agents_only_threads {
+        // scope-lint: manual: f, cm, c, h all bind community_id = $1; legacy adds a constant type list
+        format!(
+            "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
+             JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+                AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+             JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
+                AND c.deleted_at IS NULL AND {legacy}
+             LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
+             WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+                AND ((f.seq > $3 AND NOT (f.state <> 'default' OR f.marked_unread
+                        OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5),
+                            false)))
+                    OR (h.activity_at IS NULL AND h.updated_at >= $7))
+             ORDER BY f.seq LIMIT $6",
+            legacy = legacy_channel_type_sql("c.channel_type"),
+        )
+    } else {
+        // scope-lint: manual: f, cm, c, h, e all bind community_id = $1; legacy adds a constant type list
+        format!(
+            "SELECT encode(f.root_id, 'hex') AS id FROM personal_read_frontiers f
+             JOIN channel_members cm ON cm.community_id = $1 AND cm.channel_id = f.channel_id
+                AND cm.pubkey = $2 AND cm.removed_at IS NULL AND cm.role::text <> 'writer'
+             JOIN channels c ON c.community_id = $1 AND c.id = f.channel_id
+                AND c.deleted_at IS NULL AND {legacy}
+             LEFT JOIN thread_heads h ON h.community_id = $1 AND h.root_id = f.root_id
+             LEFT JOIN events e ON e.community_id = $1 AND e.created_at = h.activity_created_at
+                AND e.id = h.activity_id AND e.deleted_at IS NULL AND {earns}
+             WHERE f.community_id = $1 AND f.actor = $2 AND f.root_id <> ''::bytea
+                AND ((f.seq > $3 AND (NOT (f.state <> 'default' OR f.marked_unread
+                            OR COALESCE(f.engaged_at >= $4::timestamptz - make_interval(secs => $5),
+                                false))
+                        OR ((h.activity_at IS NULL OR e.id IS NULL)
+                            AND NOT (f.marked_unread AND f.state <> 'muted'))))
+                    OR (h.activity_at IS NULL AND h.updated_at >= $7
+                        AND NOT (f.marked_unread AND f.state <> 'muted')))
+             ORDER BY f.seq LIMIT $6",
+            legacy = legacy_channel_type_sql("c.channel_type"),
+            earns = earns_attention_sql("e.tags"),
+        )
+    };
+    // scope-lint: manual: both branches bind community_id = $1 on every table
+    let rows = sqlx::query(sqlx::AssertSqlSafe(sql))
+        .bind(community.as_uuid())
+        .bind(actor.as_slice())
+        .bind(since.seq)
+        .bind(now)
+        .bind(HORIZON_SECONDS as f64)
+        .bind(MAX_SINCE_ROWS as i64 + 1)
+        .bind(since.at)
+        .fetch_all(&mut *conn)
+        .await?;
     rows.iter()
         .map(|row| {
             Ok(Removed {

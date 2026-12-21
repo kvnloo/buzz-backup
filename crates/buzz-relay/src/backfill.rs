@@ -23,6 +23,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
+use buzz_db::activity::ThreadAttentionBackfill;
 use buzz_db::backfill::{
     AnyBackfill, BackfillId, BackfillState, BackfillStore, BatchOutcome, Claim, Control,
     EventsWalk, ExecutionLimits, ValidationOutcome,
@@ -69,12 +70,20 @@ pub struct Registration {
 /// operators who want to exercise the lifecycle (`BUZZ_EXAMPLE_BACKFILL`). It
 /// is never automatic.
 pub fn registrations(example: bool) -> Result<Vec<Registration>> {
-    let mut registrations = vec![Registration {
-        definition: Arc::new(
-            ModerationHomeChannel::new().context("moderation home channel backfill")?,
-        ),
-        automatic: false,
-    }];
+    let mut registrations = vec![
+        Registration {
+            definition: Arc::new(
+                ModerationHomeChannel::new().context("moderation home channel backfill")?,
+            ),
+            automatic: false,
+        },
+        Registration {
+            definition: Arc::new(
+                ThreadAttentionBackfill::new().context("thread attention backfill")?,
+            ),
+            automatic: false,
+        },
+    ];
     if example {
         registrations.push(Registration {
             definition: Arc::new(EventsWalk::new()?),

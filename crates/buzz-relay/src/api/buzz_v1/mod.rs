@@ -28,6 +28,12 @@ pub const VERSION: u32 = 2;
 /// `BUZZ_V1_READ_STATE_SIGNAL_ENABLED` is set.
 pub const READ_STATE_SIGNAL_EXTENSION: &str = "buzz-v1-read-state-signal";
 
+/// The `supported_extensions` name advertising that thread activity ignores
+/// replies tagged `["audience","agents"]` (`docs/buzz-v1-activity.md`).
+/// Discovery lists it only where `buzz_v1` is served and only when
+/// `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED` is set.
+pub const SKIP_AGENTS_ONLY_THREADS_EXTENSION: &str = "buzz-v1-skip-agents-only-threads";
+
 /// Narrow versioned router; unknown accessory paths never return SPA HTML.
 pub fn router(state: Arc<AppState>) -> Router {
     Router::new()

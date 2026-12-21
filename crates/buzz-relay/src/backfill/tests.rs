@@ -1,8 +1,29 @@
 //! Unit tests for the relay's backfill registrations.
 
+use buzz_db::activity::THREAD_ATTENTION_BACKFILL_ID;
 use buzz_db::backfill::{BackfillId, EXAMPLE_BACKFILL_ID};
 
 use super::{registrations, Catalog};
+
+#[test]
+fn thread_attention_backfill_is_registered_manual_only() {
+    let id = BackfillId::new(THREAD_ATTENTION_BACKFILL_ID).expect("valid thread attention id");
+    let regs = registrations(false).expect("registrations");
+    let shipped = regs
+        .iter()
+        .find(|r| r.definition.id() == &id)
+        .expect("thread attention backfill registered");
+    assert!(
+        !shipped.automatic,
+        "ships with its write path and must be started manually"
+    );
+    let catalog = Catalog::new(regs, true).expect("catalog");
+    assert!(catalog.definition(&id).is_some());
+    assert!(
+        !catalog.gates_readiness(&id),
+        "manual backfill must not gate readiness"
+    );
+}
 
 #[test]
 fn the_example_definition_is_registered_only_when_enabled() {

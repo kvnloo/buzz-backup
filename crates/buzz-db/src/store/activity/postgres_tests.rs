@@ -4331,17 +4331,109 @@ async fn activity_skip_agents_only_threads_lost_write_staged_delete_and_toggle()
     assert!(rb_restored.unread && preview_text(&rb_restored) == Some("rb older quiet"));
 }
 
+/// Isolated database fixture for tests that run the fleet-wide
+/// `activity.thread_attention.v1` backfill through [`crate::backfill::BackfillStore`].
+async fn scratch_fixture(prefix: &str) -> (Fixture, crate::test_support::ScratchDb) {
+    set_writer_enabled(true);
+    set_skip_agents_only_threads(false);
+    let (pool, scratch) =
+        crate::test_support::ScratchDb::migrated(&crate::test_support::database_url(), prefix)
+            .await;
+    let db = Db::from_pool(pool.clone());
+    let community = db
+        .ensure_configured_community(
+            crate::Scope::Fleet,
+            &format!("activity-{}.local", Uuid::new_v4()),
+        )
+        .await
+        .expect("create community")
+        .id;
+    let mut f = Fixture {
+        db,
+        pool,
+        community,
+        channel: Uuid::nil(),
+        me: Keys::generate(),
+        other: Keys::generate(),
+        base: Timestamp::now().as_secs() - 600,
+    };
+    f.channel = f.channel().await;
+    (f, scratch)
+}
+
+/// Drive [`ThreadAttentionBackfill`] to terminal completion through the
+/// production [`crate::backfill::BackfillStore`] (`register`, `start`, `claim`,
+/// bounded `run_batch` loop, `validate_and_complete`).
+async fn run_thread_attention_backfill(db: &Db, batch_limit: u32) {
+    use crate::store::backfill::{
+        Audited, Backfill, BatchOutcome, Control, ExecutionLimits, OperatorRequest, RetryPolicy,
+        ValidationOutcome,
+    };
+    use std::num::NonZeroU32;
+    use std::time::Duration;
+
+    let store = db.backfill_store();
+    let def = ThreadAttentionBackfill::with_batch_limit(
+        NonZeroU32::new(batch_limit).expect("non-zero batch limit"),
+    )
+    .expect("thread attention backfill definition");
+    let limits = ExecutionLimits {
+        lease: Duration::from_secs(120),
+        batch_timeout: Duration::from_secs(30),
+        lock_timeout: Duration::from_secs(5),
+        validation_timeout: Duration::from_secs(30),
+        retry: RetryPolicy {
+            max_attempts: 3,
+            initial_backoff: Duration::ZERO,
+            max_backoff: Duration::ZERO,
+        },
+    };
+    store
+        .register(Backfill::id(&def), "test")
+        .await
+        .expect("register");
+    let op = OperatorRequest {
+        request_id: Uuid::new_v4(),
+        actor: [7; 32],
+    };
+    let started = store.start(&def, &limits, &op).await.expect("start");
+    assert!(
+        matches!(started, Audited::Fresh(Control::Applied(_))),
+        "{started:?}"
+    );
+    let claim = store
+        .claim(&[Backfill::id(&def).clone()], "test-worker", limits.lease)
+        .await
+        .expect("claim")
+        .expect("claimable");
+    loop {
+        match store.run_batch(&def, &claim, &limits).await.expect("batch") {
+            BatchOutcome::Advanced { .. } => {}
+            BatchOutcome::ReachedBound { .. } | BatchOutcome::NeedsValidation => break,
+            other => panic!("unexpected batch outcome: {other:?}"),
+        }
+    }
+    assert_eq!(
+        store
+            .validate_and_complete(&def, &claim, &limits)
+            .await
+            .expect("validate"),
+        ValidationOutcome::Completed
+    );
+}
+
 /// Rollout and lifecycle regressions:
 /// - Turning the setting on repairs `thread_heads` past engagement rank 512
 ///   and freshly followed threads (`engaged_at = epoch 0`).
-/// - Resumable multi-batch `backfill_thread_attention` drains mixed-version
-///   `NULL` rows so deleting a newer reply recovers an older unread reply.
+/// - Durable multi-batch `activity.thread_attention.v1` backfill drains
+///   mixed-version `NULL` rows so deleting a newer reply recovers an older
+///   unread reply.
 /// - Re-enabling after a temporary disable (ON to OFF to ON) repairs threads
 ///   past engagement rank 512 even when off-mode writes leave `seen_at = NULL`.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows() {
-    let f = fixture().await;
+    let (f, _scratch) = scratch_fixture("activity_rollout_512").await;
     f.list().await;
 
     // Mixed-version rolling deploy: new pod writes read P1 (indexed), old pod
@@ -4386,19 +4478,17 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
     seed_engaged_threads(&f, "bb", 520).await;
     let _ = f.list().await;
 
-    // Resumable multi-batch backfill drains all NULL rows before enabling.
-    let first =
-        f.db.backfill_thread_attention_for_test(f.community, 2)
-            .await
-            .expect("backfill");
-    assert_eq!(first.classified, 3, "mp2 + old_p1 + quiet head on old");
-    assert_eq!(first.earning, 2, "mp2 + old_p1 earn attention");
-    let second =
-        f.db.backfill_thread_attention_for_test(f.community, 2)
-            .await
-            .expect("idempotent rerun");
-    assert_eq!(second.classified, 0);
-    assert_eq!(second.earning, 0);
+    // Durable multi-batch backfill drains and validates all NULL rows before enabling.
+    run_thread_attention_backfill(&f.db, 2).await;
+    let remaining_null: i64 = sqlx::query_scalar(
+        "SELECT count(*) FROM thread_metadata \
+         WHERE community_id = $1 AND attention_received_at IS NULL",
+    )
+    .bind(f.community.as_uuid())
+    .fetch_one(&f.pool)
+    .await
+    .expect("count remaining NULL");
+    assert_eq!(remaining_null, 0);
 
     let guard = SkipAgentsOnlyGuard::enable();
     let page = f.list().await;
@@ -4441,17 +4531,17 @@ async fn activity_skip_agents_only_threads_rollout_past_rank_512_and_legacy_rows
 }
 
 /// If `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled before
-/// `backfill_thread_attention` finishes (or while an old pod still writes
-/// `NULL`), `fill_threads(true)` stamps `filtered_verified_id` from an
-/// incomplete index. Rerunning `backfill_thread_attention` invalidates
-/// `filtered_verified_id` on roots it classifies as earning so threads past
-/// engagement rank 512 (including followed threads older than 30 days) recover
-/// on both `since` and full list reads, while soft-deleting a `NULL` reply
-/// writes `attention_received_at = '-infinity'` so backfill never indexes it.
+/// `activity.thread_attention.v1` finishes, `fill_threads(true)` stamps
+/// `filtered_verified_id` from an incomplete index. Running
+/// `activity.thread_attention.v1` invalidates `filtered_verified_id` on roots
+/// it classifies as earning so threads past engagement rank 512 (including
+/// followed threads older than 30 days) recover on both `since` and full list
+/// reads, while soft-deleting a `NULL` reply writes
+/// `attention_received_at = '-infinity'` so backfill never indexes it.
 #[tokio::test]
 #[ignore = "requires Postgres"]
 async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
-    let f = fixture().await;
+    let (f, _scratch) = scratch_fixture("activity_late_bf_520").await;
     f.list().await;
 
     // Backdate account start so 35-day-old replies are unread.
@@ -4567,12 +4657,7 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
     let marker = poisoned.marker.expect("poisoned list marker");
 
     // Late backfill classifies far_p1 + mx_p2 and invalidates both thread_heads.
-    let bf =
-        f.db.backfill_thread_attention_for_test(f.community, 2)
-            .await
-            .expect("late backfill");
-    assert_eq!(bf.classified, 3, "far_root (depth 0) + far_p1 + mx_p2");
-    assert_eq!(bf.earning, 2, "far_p1 + mx_p2 earn attention");
+    run_thread_attention_backfill(&f.db, 2).await;
 
     for root in [&far_root, &mx_root] {
         assert!(
@@ -4617,15 +4702,215 @@ async fn activity_skip_agents_only_threads_late_backfill_recovers_rank_520() {
         .expect("list recovers mx_root");
     assert!(rec_mx.unread && rec_mx.preview.as_ref().unwrap().id == mx_p2.id.to_hex());
 
-    // Idempotent rerun touches nothing and leaves filtered_verified_id stamped.
-    let rerun =
-        f.db.backfill_thread_attention_for_test(f.community, 2)
-            .await
-            .expect("rerun backfill");
-    assert_eq!(rerun.classified, 0);
-    assert_eq!(rerun.earning, 0);
     assert_eq!(
         filtered_verified_id(&f, &far_root).await.as_deref(),
         Some(far_p1.id.as_bytes().as_slice())
     );
+}
+
+/// When all replies in a thread are `["audience","agents"]` (or after its last
+/// attention-earning reply is deleted), an explicit manual unread reminder
+/// (`mark_unread`) stays in the list, totals, and `since` reads with
+/// `preview: None` and the channel's creation time as `sort_at` (never an
+/// agents-only preview or timestamp) until cleared via `mark_through` or muted.
+#[tokio::test]
+#[ignore = "requires Postgres"]
+async fn activity_skip_agents_only_threads_manual_unread_reminder() {
+    let f = fixture().await;
+    let _guard = SkipAgentsOnlyGuard::enable();
+    let baseline = f.list().await;
+    let mut marker = baseline.marker.expect("baseline marker");
+
+    let channel_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM channels WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(f.channel)
+            .fetch_one(&f.pool)
+            .await
+            .expect("channel created_at");
+
+    // 1. Thread with only agents-only replies, followed, then marked unread.
+    let root = f.post(&f.me, "agents-only root", 10).await;
+    f.follow(&root, Follow::Followed).await;
+    let quiet1 = store_quiet(&f, &f.other, &root, "quiet 1", 20).await;
+    // Before mark_unread: hidden from list and totals.
+    let before = f.list().await;
+    assert!(before.rows.iter().all(|r| r.id != root.id.to_hex()));
+    assert_eq!(before.totals.expect("totals").thread, 0);
+
+    // Mark unread without message_id: appears in list, totals, named read, and since.
+    f.intent(ReadIntent::MarkUnread {
+        target: ReadTarget {
+            channel_id: f.channel,
+            root_id: Some(root.id.to_hex()),
+        },
+        message_id: None,
+    })
+    .await;
+
+    let since1 = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    let since_row = since1
+        .rows
+        .iter()
+        .find(|r| r.id == root.id.to_hex())
+        .expect("since lists manual unread reminder");
+    assert!(since_row.unread);
+    assert_eq!(since_row.preview, None, "no agents-only preview");
+    assert_eq!(
+        since_row.at,
+        channel_created_at.timestamp(),
+        "no agents-only sort time"
+    );
+    assert!(
+        since1.removed.iter().all(|r| r.id != root.id.to_hex()),
+        "reminder must not be emitted in removed"
+    );
+    assert_eq!(since1.totals.expect("since totals").thread, 1);
+    marker = since1.marker.expect("since1 marker");
+
+    // Another agents-only reply arrives: reminder stays with no preview/sort shift.
+    let _quiet2 = store_quiet(&f, &f.other, &root, "quiet 2", 30).await;
+    let list_after_q2 = f.list().await;
+    let row_after_q2 = list_after_q2
+        .rows
+        .iter()
+        .find(|r| r.id == root.id.to_hex())
+        .expect("list keeps reminder");
+    assert!(row_after_q2.unread);
+    assert_eq!(row_after_q2.preview, None);
+    assert_eq!(row_after_q2.at, channel_created_at.timestamp());
+    assert_eq!(list_after_q2.totals.expect("totals").thread, 1);
+
+    // Stale agents-only thread_heads row with stalled freshness check: must NOT
+    // leak the agents-only preview or sort time while marked_unread is true.
+    let stale_ts = chrono::DateTime::from_timestamp(f.base as i64 + 500, 0).expect("stale ts");
+    sqlx::query(
+        "UPDATE thread_heads SET activity_at = $3, activity_id = $4, activity_created_at = $5, \
+            activity_pubkey = $6, activity_text = 'quiet 1' \
+         WHERE community_id = $1 AND root_id = $2",
+    )
+    .bind(f.community.as_uuid())
+    .bind(root.id.as_bytes().as_slice())
+    .bind(stale_ts)
+    .bind(quiet1.id.as_bytes().as_slice())
+    .bind(chrono::DateTime::from_timestamp(quiet1.created_at.as_secs() as i64, 0).unwrap())
+    .bind(f.other.public_key().to_bytes().as_slice())
+    .execute(&f.pool)
+    .await
+    .expect("inject stale agents-only head");
+    use super::test_hooks::{set_freshness, Freshness, Query as HookQuery};
+    set_freshness(f.community, Some(Freshness::Stalls(HookQuery::Threads)));
+    let stalled = f.list().await;
+    set_freshness(f.community, None);
+    let stalled_row = stalled
+        .rows
+        .iter()
+        .find(|r| r.id == root.id.to_hex())
+        .expect("stalled list keeps reminder");
+    assert!(stalled_row.unread);
+    assert_eq!(
+        stalled_row.preview, None,
+        "stale head must not leak preview"
+    );
+    assert_eq!(
+        stalled_row.at,
+        channel_created_at.timestamp(),
+        "stale head must not leak agents-only sort time"
+    );
+
+    // Clear reminder via mark_through (even while state = followed): removed on since, totals = 0.
+    let _ = f.list().await;
+    f.mark_through(Some(&root), &root).await;
+    let since_cleared = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(since_cleared.rows.iter().all(|r| r.id != root.id.to_hex()));
+    assert!(
+        since_cleared
+            .removed
+            .iter()
+            .any(|r| r.kind == RowKind::Thread && r.id == root.id.to_hex()),
+        "clearing reminder on followed agents-only thread must emit removed: {:?}",
+        since_cleared.removed
+    );
+    assert_eq!(since_cleared.totals.expect("totals").thread, 0);
+
+    // 2. Mark unread again, then mute: removed on since, totals = 0.
+    f.intent(ReadIntent::MarkUnread {
+        target: ReadTarget {
+            channel_id: f.channel,
+            root_id: Some(root.id.to_hex()),
+        },
+        message_id: None,
+    })
+    .await;
+    let after_reflag = f.list().await;
+    assert_eq!(after_reflag.totals.expect("totals").thread, 1);
+    marker = after_reflag.marker.expect("marker");
+
+    f.intent(ReadIntent::SetState {
+        target: ReadTarget {
+            channel_id: f.channel,
+            root_id: Some(root.id.to_hex()),
+        },
+        state: ReadState::Muted,
+    })
+    .await;
+    let since_muted = f
+        .read(&Query {
+            select: Select::Since(marker),
+            ..all()
+        })
+        .await;
+    assert!(since_muted.rows.iter().all(|r| r.id != root.id.to_hex()));
+    assert!(since_muted
+        .removed
+        .iter()
+        .any(|r| r.kind == RowKind::Thread && r.id == root.id.to_hex()));
+    assert_eq!(since_muted.totals.expect("totals").thread, 0);
+
+    // 3. Thread with an earning reply + agents-only reply + marked_unread:
+    // deleting the earning reply keeps the reminder in list, totals, and since
+    // (with preview: None and channel created_at), and does NOT emit removed.
+    let del_root = f.post(&f.me, "delete-earning root", 40).await;
+    let earning = f.reply(&f.other, &del_root, "person reply", 41).await;
+    let _q_after = store_quiet(&f, &f.other, &del_root, "quiet behind", 42).await;
+    f.intent(ReadIntent::MarkUnread {
+        target: ReadTarget {
+            channel_id: f.channel,
+            root_id: Some(del_root.id.to_hex()),
+        },
+        message_id: None,
+    })
+    .await;
+    let pre_del = f.list().await;
+    let pre_del_marker = pre_del.marker.expect("pre_del marker");
+    soft_delete_reply(&f, &del_root, &earning).await;
+    let post_del_since = f
+        .read(&Query {
+            select: Select::Since(pre_del_marker),
+            ..all()
+        })
+        .await;
+    let kept = post_del_since
+        .rows
+        .iter()
+        .find(|r| r.id == del_root.id.to_hex())
+        .expect("since keeps manual unread reminder after earning reply deleted");
+    assert!(kept.unread);
+    assert_eq!(kept.preview, None);
+    assert_eq!(kept.at, channel_created_at.timestamp());
+    assert!(post_del_since
+        .removed
+        .iter()
+        .all(|r| r.id != del_root.id.to_hex()));
+    assert_eq!(post_del_since.totals.expect("totals").thread, 1);
 }

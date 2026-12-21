@@ -588,15 +588,24 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
         .ensure_configured_community(Scope::Fleet, &host)
         .await
         .unwrap();
-    // The signal is listed only where `buzz_v1` is served, and only once its
-    // own flag is on. `(false, true)` cannot come from the environment (the
-    // flag is ignored while v1 is off); it pins that the listing sits inside
-    // the served block rather than trusting the flag alone.
-    for (enabled, signal) in [(false, false), (true, false), (true, true), (false, true)] {
+    // The signal and skip-agents-only-threads extensions are listed only where
+    // `buzz_v1` is served, and only once their own flags are on.
+    // `(false, true, true)` cannot come from the environment (the sub-flags are
+    // ignored while v1 is off); it pins that both listings sit inside the served
+    // block rather than trusting the sub-flags alone.
+    for (enabled, signal, skip_agents) in [
+        (false, false, false),
+        (true, false, false),
+        (true, true, false),
+        (true, false, true),
+        (true, true, true),
+        (false, true, true),
+    ] {
         let mut state = (*fixture).clone();
         let config = Arc::make_mut(&mut state.config);
         config.buzz_v1_enabled = enabled;
         config.buzz_v1_read_state_signal_enabled = signal;
+        config.buzz_v1_skip_agents_only_threads_enabled = skip_agents;
         config.buzz_v1_retention_seconds = 1234;
         let state = Arc::new(state);
         for known_host in [true, false] {
@@ -635,8 +644,8 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 );
                 // A `buzz-v1-` extension names an addition to version 2, so it
                 // is listed only where `buzz_v1` is served. Thread follows are
-                // listed wherever it is; the read-state signal also needs its
-                // own flag.
+                // listed wherever it is; the read-state signal and agents-only
+                // thread skip policy also need their own flags.
                 let mut expected = Vec::new();
                 if enabled {
                     expected.push("buzz-v1-thread-follow");
@@ -644,10 +653,13 @@ async fn accessory_discovery_is_host_bound_and_opt_in() {
                 if enabled && signal {
                     expected.push("buzz-v1-read-state-signal");
                 }
+                if enabled && skip_agents {
+                    expected.push("buzz-v1-skip-agents-only-threads");
+                }
                 assert_eq!(
                     buzz_v1_extensions(&doc),
                     expected,
-                    "enabled={enabled} signal={signal} path={path}"
+                    "enabled={enabled} signal={signal} skip_agents={skip_agents} path={path}"
                 );
                 if enabled && known_host {
                     // Exactly these fields: context and thread-cap limits are
@@ -1895,6 +1907,72 @@ async fn accessory_skip_agents_only_threads_end_to_end() {
     let page = f.get("/buzz/v1/me/activity?kinds=thread").await;
     assert_eq!(page["rows"], json!([]), "{page}");
     assert_eq!(page["totals"]["thread"], 0, "{page}");
+    let since_before_flag = page["marker"].as_str().unwrap().to_owned();
+
+    // Manually marking an agents-only thread unread keeps it in write rows,
+    // list, totals, and `since` with `preview: null` and channel created_at
+    // (no agents-only preview or sort time) until cleared via `mark_through`.
+    let channel_created_at: chrono::DateTime<chrono::Utc> =
+        sqlx::query_scalar("SELECT created_at FROM channels WHERE community_id = $1 AND id = $2")
+            .bind(f.community.as_uuid())
+            .bind(f.channel)
+            .fetch_one(f.state.db.pool())
+            .await
+            .unwrap();
+    let flag_quiet = json!({ "type": "mark_unread", "target": target });
+    let res = f.write(json!([flag_quiet])).await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]), "{res}");
+    assert_eq!(res["rows"][0]["unread"], true, "{res}");
+    assert!(res["rows"][0]["preview"].is_null(), "{res}");
+    assert_eq!(
+        res["rows"][0]["at"],
+        json!(channel_created_at.timestamp()),
+        "{res}"
+    );
+    let since_flagged = f
+        .get(&format!(
+            "/buzz/v1/me/activity?kinds=thread&since={since_before_flag}"
+        ))
+        .await;
+    assert_eq!(
+        since_flagged["rows"].as_array().unwrap().len(),
+        1,
+        "{since_flagged}"
+    );
+    assert_eq!(since_flagged["rows"][0]["unread"], true, "{since_flagged}");
+    assert!(
+        since_flagged["rows"][0]["preview"].is_null(),
+        "{since_flagged}"
+    );
+    assert_eq!(
+        since_flagged["rows"][0]["at"],
+        json!(channel_created_at.timestamp()),
+        "{since_flagged}"
+    );
+    assert_eq!(since_flagged["totals"]["thread"], 1, "{since_flagged}");
+    let marker_while_flagged = since_flagged["marker"].as_str().unwrap().to_owned();
+
+    // Clearing via mark_through on the root removes the reminder from list,
+    // totals, and reports it in `since` `removed`.
+    let clear_root = json!({
+        "type": "mark_through",
+        "target": target,
+        "message_id": root.id.to_hex(),
+    });
+    let res = f.write(json!([clear_root])).await;
+    assert_eq!(res["outcomes"], json!([{"status": "applied"}]), "{res}");
+    let since_cleared = f
+        .get(&format!(
+            "/buzz/v1/me/activity?kinds=thread&since={marker_while_flagged}"
+        ))
+        .await;
+    assert_eq!(since_cleared["rows"], json!([]), "{since_cleared}");
+    assert_eq!(
+        since_cleared["removed"],
+        json!([{"kind": "thread", "id": root.id.to_hex()}]),
+        "{since_cleared}"
+    );
+    assert_eq!(since_cleared["totals"]["thread"], 0, "{since_cleared}");
 
     // A person replies after: thread is listed, unread, and previews the person.
     let person1 = make_reply(&f.other, "person answer", false, vec![]);

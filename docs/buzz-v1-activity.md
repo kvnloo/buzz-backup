@@ -20,9 +20,11 @@ Version 2 is the contract below, and it stays 2: the relay adds to it and
 never changes or removes what it defines, so a client built for version 2
 keeps working against every later relay. The relay names each addition in
 NIP-11 `supported_extensions` (see [Compatibility](#compatibility)), today
-[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served, and
+[`buzz-v1-thread-follow`](#thread-follows), wherever `/buzz/v1` is served,
 [`buzz-v1-read-state-signal`](#read-state-signal), once the operator has turned
-it on ([Rollout](#read-state-signal-rollout)). Version 1
+it on ([Rollout](#read-state-signal-rollout)), and
+`buzz-v1-skip-agents-only-threads`, once the operator has turned on
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`. Version 1
 (`/me/sidebar`) was never used by a released client and is gone; a client that
 finds a version other than 2 shows no read state. Use the requesting origin
 plus this relative prefix. Discovery is a configured
@@ -109,7 +111,9 @@ not this API.
   the previous one, or `preview` is null.
 - **`at`** is the sort key: the relay's arrival time, in Unix seconds, of the
   message in `preview`. A conversation with no such message carries its
-  creation time. A reply inside a thread moves the thread's row, not its
+  creation time. A thread kept with `preview: null` because you flagged it
+  unread while `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` carries its
+  channel's creation time. A reply inside a thread moves the thread's row, not its
   conversation's. To also move a conversation up when one of your threads in
   it gets a reply, take the later of its `at` and its thread rows' `at`;
   thread rows carry `channel_id`.
@@ -123,8 +127,12 @@ not this API.
     after your read position, and you were last part of it (posted, or were
     replied to or tagged by a reply that [earns attention](#what-earns-attention))
     within 30 days, or you follow it, however long ago that was. Or you flagged
-    it unread. A thread whose only replies are for agents only is not listed
-    and not unread while that setting is on.
+    it unread. While `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`, a thread
+    whose only replies are for agents only is not listed and not unread, except
+    when you flagged it unread and have not muted it; that manual reminder stays
+    in the list, totals, and `since` with `preview: null` and its channel's
+    creation time as `at` (never an agents-only preview or sort time) until you
+    clear it with `mark_through` or mute it.
   - mention: it arrived after the read position of the channel timeline or
     thread it is in, and was not read on its own (`mark_read`). Marking that
     scope read reads its mentions.
@@ -387,9 +395,9 @@ again.
   makes the row unread when it is top-level or a reply broadcast to the
   channel, is not yours, is not tagged `["audience","agents"]`, and the
   conversation is not muted. A reply that is not yours does the same for its
-  thread's row, skipping `["audience","agents"]` replies when
-  `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is enabled on the relay. A
-  message that tags you is a mention only when it earns attention.
+  thread's row, skipping `["audience","agents"]` replies when NIP-11
+  `supported_extensions` lists `buzz-v1-skip-agents-only-threads`. A message
+  that tags you is a mention only when it earns attention.
 - **After joining a channel, read `since`** to get its row.
 - **Keep the list and its marker across restarts**, so a start is a `since`
   read, not a first page.
@@ -785,9 +793,9 @@ These are accepted. Each is rare, and the counters above watch the first two.
   `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true` is set, thread repair and
   freshness checks read `idx_thread_metadata_attention_received` directly by
   arrival (`attention_received_at DESC, event_id ASC` with `LIMIT 1`), after
-  `buzz-admin backfill-thread-attention` classifies pre-migration rows
-  (`attention_received_at IS NULL`). Quiet agents-only tails of any length scan
-  zero replies on steady-state list reads and never bury an earlier
+  the manual backfill `activity.thread_attention.v1` classifies pre-migration
+  rows (`attention_received_at IS NULL`). Quiet agents-only tails of any length
+  scan zero replies on steady-state list reads and never bury an earlier
   attention-earning reply. `thread_heads.filtered_verified_id` binds filtered
   verification to the exact `activity_id` it verified (or `''::bytea` when
   empty) while `seen_at IS NULL`, so any unverified row (including one modified
@@ -836,19 +844,27 @@ position is never returned.
 only eligible attention-earning replies. Apply both migrations before deploying
 any pod at this release, even with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED`
 off, because ingest, import, soft-delete and user-deletion write both columns.
-Deploy fleet-wide with the setting off until no older pods remain, then run
-`buzz-admin backfill-thread-attention` per community (resumable 1,000-row
-transactions, safe while serving) before turning it on. Enabling the setting
-before backfill finishes, or while older pods still write `NULL` rows, silently
-hides unclassified replies with no runtime error; rerunning
-`buzz-admin backfill-thread-attention` after older pods exit invalidates
-affected `thread_heads` rows and recovers them (including threads past
-engagement rank 512 and older than 30 days) on the next read.
+Deploy fleet-wide with the setting off until no older pods remain, then run the
+manual durable backfill `activity.thread_attention.v1`
+(`buzz-admin backfills --origin <admin origin> start activity.thread_attention.v1`;
+see [Durable data backfills](data-backfills.md)) and wait for its validation to
+reach `completed`. Because completion is terminal for a stable backfill ID, do
+not start `activity.thread_attention.v1` while older pods can still insert
+`NULL` rows. Also ensure clients that honor `buzz-v1-skip-agents-only-threads`
+from NIP-11 `supported_extensions` are rolled out before enabling
+`BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true`: otherwise connected clients
+apply live agents-only replies locally to existing thread rows, and an
+unrelated `since` update can persist that stale unread row alongside the
+relay's lower unread count. Enabling the setting before the backfill completes
+silently hides unclassified replies with no runtime error; completing
+`activity.thread_attention.v1` after older pods exit invalidates affected
+`thread_heads` rows so they recover (including threads past engagement rank 512
+and older than 30 days) on the next read.
 
 Turning the setting on repairs existing `thread_heads` rows with an agents-only
 preview on read regardless of engagement rank, or ahead of time for the last
 30 days with `BUZZ_V1_SKIP_AGENTS_ONLY_THREADS_ENABLED=true buzz-admin
-warm-activity` (which also drains any remaining `NULL` rows first). Filtered
+warm-activity` (after `activity.thread_attention.v1` has completed). Filtered
 writes leave `thread_heads.seen_at` NULL so turning the setting back off lets
 `main`'s reads repair rows within the 512-thread probe cap and `warm-activity`
 rebuilds threads with replies in the last 30 days; threads past engagement rank
