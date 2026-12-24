@@ -457,8 +457,8 @@ again.
   - For a [relayed message](#relayed-messages) of yours, leave `unread` as it
     is on every device, including the one that sent it. If you already list
     every row the message affects, skip the `since` check for this message.
-    If a broadcast reply reaches only one listed row and that row is unread,
-    still read `since` about a second later to discover the missing row.
+    If any of them is not listed, read `since` about a second later to find
+    it, unless the message is tagged `["audience","agents"]`.
     An older relay may still advance your read position. The next normal
     sync picks up that change.
   - For other messages of yours, mark the row read if this client sent it.
